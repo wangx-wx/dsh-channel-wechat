@@ -160,6 +160,20 @@ export interface PeerMapOptions {
    * re-apply it.
    */
   applyPermission?: (handle: AgentHandleLike) => void
+  /**
+   * Put a session under the Workspace that owns its directory, when one exists.
+   *
+   * The plugin creates sessions through the agent registry, which never touches
+   * the Workspace registry; a WeChat session is therefore unowned and the GUI
+   * files it under "Ungrouped". Attaching it to the Workspace that already owns
+   * the recorded cwd puts it where the user expects, without inventing a
+   * Workspace for a directory nobody registered.
+   *
+   * Best-effort by contract: the callback owns its own error handling, because a
+   * missing registry or a cwd that no longer resolves must never cost the user
+   * the answer to their message.
+   */
+  attachWorkspace?: (sessionId: SessionId, cwd: string | undefined) => Promise<void>
 }
 
 /**
@@ -319,6 +333,8 @@ export class PeerMap {
    * session keeps the composition's own default.
    */
   private readonly applyPermission: ((handle: AgentHandleLike) => void) | undefined
+  /** See {@link PeerMapOptions.attachWorkspace}. Best-effort, after create or resume. */
+  private readonly attachWorkspace: ((sessionId: SessionId, cwd: string | undefined) => Promise<void>) | undefined
   /**
    * The generation each peer is currently addressing.
    *
@@ -362,6 +378,7 @@ export class PeerMap {
     this.presets = options.presets
     this.generations = options.generations
     this.applyPermission = options.applyPermission
+    this.attachWorkspace = options.attachWorkspace
   }
 
   /**
@@ -400,6 +417,7 @@ export class PeerMap {
     const adopted = this.adopt(sessionId)
     if (adopted !== undefined) {
       this.entries.set(peerId, { handle: adopted })
+      void this.attachWorkspaceOf(sessionId, adopted)
       return adopted
     }
     // Resolved before the existence probe, because the directory decides where a
@@ -426,7 +444,29 @@ export class PeerMap {
     // {@link PeerMapOptions.applyPermission}.
     if (!resumed) this.applyPermission?.(handle)
     this.entries.set(peerId, { handle })
+    void this.attachWorkspaceOf(sessionId, handle)
     return handle
+  }
+
+  /**
+   * Put a session under the Workspace that owns its recorded cwd, when one
+   * exists. Best-effort: a missing registry, an unresolvable cwd, or a
+   * validation mismatch is swallowed so it never costs the user the answer to
+   * their message. The callback logs its own failures.
+   * @param sessionId - the persisted session id.
+   * @param handle - the live handle whose header carries the recorded cwd.
+   *
+   * Runs detached: the caller fires it without awaiting, so a slow Workspace
+   * lookup never delays when the turn starts.
+   */
+  private async attachWorkspaceOf(sessionId: SessionId, handle: AgentHandleLike): Promise<void> {
+    const attach = this.attachWorkspace
+    if (attach === undefined) return
+    try {
+      await attach(sessionId, sessionHeaderOf(handle)?.cwd)
+    } catch {
+      // Swallowed on purpose. See this method's note.
+    }
   }
 
   /**

@@ -803,3 +803,66 @@ describe('the working directory a session records', () => {
     expect(await map.cwdFor('user-7')).toBe('D:\\work\\original')
   })
 })
+
+describe('the Workspace a session is attached to', () => {
+  it('attaches a created session to the Workspace that owns its cwd', async () => {
+    // The plugin creates sessions through the registry, so nothing records the
+    // Workspace; the map hands the recorded cwd to the attach hook so the GUI
+    // does not file every WeChat session under "Ungrouped".
+    const f = fakeRegistry()
+    const attached: { sessionId: string; cwd: string | undefined }[] = []
+    const map = new PeerMap({
+      registry: f.registry as never,
+      cwd: 'D:\\work\\default',
+      attachWorkspace: async (sessionId, cwd) => { attached.push({ sessionId: String(sessionId), cwd }) },
+    })
+
+    await map.sessionFor('user-7')
+
+    expect(attached).toEqual([{ sessionId: sessionIdFor('user-7', 0), cwd: 'D:\\work\\default' }])
+  })
+
+  it('attaches a resumed session with the cwd it recorded, not the configured one', async () => {
+    const sessionId = sessionIdFor('user-7', 0)
+    const f = fakeRegistry({
+      existingSessions: [sessionId],
+      recordedCwds: { [sessionId]: 'D:\\work\\original' },
+    })
+    const attached: { sessionId: string; cwd: string | undefined }[] = []
+    const map = new PeerMap({
+      registry: f.registry as never,
+      sessionExists: async () => true,
+      cwd: 'D:\\work\\default',
+      attachWorkspace: async (sid, cwd) => { attached.push({ sessionId: String(sid), cwd }) },
+    })
+
+    await map.sessionFor('user-7')
+
+    expect(f.resumed).toHaveLength(1)
+    expect(attached).toEqual([{ sessionId, cwd: 'D:\\work\\original' }])
+  })
+
+  it('does not let a failing attach cost the session', async () => {
+    // Attaching is organisational: a Workspace registry that is absent, a cwd
+    // that no longer resolves, or a validation mismatch must never drop a message.
+    const f = fakeRegistry()
+    const map = new PeerMap({
+      registry: f.registry as never,
+      cwd: 'D:\\work\\default',
+      attachWorkspace: async () => { throw new Error('workspace refuses') },
+    })
+
+    const handle = await map.sessionFor('user-7')
+
+    expect(handle.agent.id).toBe(sessionIdFor('user-7', 0))
+    // The session is still recorded for reuse despite the attach failure.
+    expect(await map.sessionFor('user-7')).toBe(handle)
+  })
+
+  it('attaches nothing when the deployment composes no Workspace registry', async () => {
+    const f = fakeRegistry()
+    const map = new PeerMap({ registry: f.registry as never, cwd: 'D:\\work\\default' })
+
+    await expect(map.sessionFor('user-7')).resolves.toBeDefined()
+  })
+})
