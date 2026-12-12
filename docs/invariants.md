@@ -351,6 +351,18 @@ fail-closed 的 `'unavailable'`），提问转对话要能和过期区分开。
 **依据**：plan-v1 §5.5、§Q47、§Q53；`src/index.ts` 的 `Config`、`src/bridge/local-commands.ts`、
 `src/bridge/peer-map.ts` 的 `startNewIn`、`src/channel/directory.ts`。
 
+### 会话创建/恢复后挂到已存在工作区，匹配不到就保持未分组
+
+**规则**：会话创建或恢复后，按会话的 `cwd` 在 `workspaceRegistry` 里 `resolveByPath(cwd)` 找**已存在**的工作区；找到就 `attachSession(sessionId)`，找不到就**不挂**——不新建工作区。挂载是 best-effort，失败只经 `reporterFor` 上报，绝不抛出、绝不阻塞或失败这一轮回复；`createSession` 里以 `void this.attachWorkspaceOf(...)` **分离触发**，不在创建路径上加 `await`。
+
+**违反的后果**：本插件用 `ctx.agents.create` 直接建会话，绕开了工作区控制器的挂载路径；而工作区的 `bootstrap()` 只在注册表**首次初始化**时把历史会话分组，之后新会话不自动补挂。于是微信会话**不属于任何工作区**，GUI 侧栏把它归到「未分组」——用户在工作区里找不到自己刚建的对话，与「会话没生成」无法区分。
+
+**为什么不在创建路径上 `await`**：`createSession` 每多一个 suspension point 都会推迟本轮 turn 的开始，是**可观测**的（见 `hasCwdStore`/`cwdOf` 处的注释）。挂载只是组织性副作用，不该让用户多等一次 `realpath` + 落盘；实测无条件 `await` 会打乱 `tests/unit/runtime.spec.ts`「the reply path」的时序。
+
+**匹配不到不新建工作区**：给一个没人注册过的目录凭空造一个工作区，等于把插件的运行目录变成用户的持久配置。
+
+**依据**：`src/index.ts` 的 `workspaceAttacherOf`；`src/bridge/peer-map.ts` 的 `attachWorkspaceOf`；`src/channel/channel.ts`、`src/channel/runtime.ts` 的 `attachWorkspace` 透传；工作区侧 `workspace/src/index.ts` 的 `resolveByPath`/`bootstrap`、`entity.ts` 的 `attachSession`；`tests/unit/peer-map.spec.ts`「the Workspace a session is attached to」（4 条）、`tests/integration/channel.spec.ts`「attaching a WeChat session to its Workspace」（真实 `apply`）。
+
 ### 可选服务用 `ctx.get()`，不要写进 `inject`
 
 **规则**：`attachments` / `llm` / `agentPresets` / `connection` 用 `ctx.get()` 读取并判空。

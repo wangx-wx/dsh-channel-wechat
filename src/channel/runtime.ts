@@ -129,6 +129,15 @@ export interface RuntimeOptions {
    */
   applyPermission?: (handle: AgentHandleLike) => void
   /**
+   * Put a session under the Workspace that owns its cwd, when one exists.
+   *
+   * The plugin creates sessions through the agent registry, which never touches
+   * the Workspace registry, so a WeChat session would otherwise sit unowned and
+   * the GUI would file it under "Ungrouped". Optional because a deployment may
+   * compose no Workspace registry. Best-effort - see the peer map's note.
+   */
+  attachWorkspace?: (sessionId: string, cwd: string | undefined) => Promise<void>
+  /**
    * The interaction cards this channel answers.
    *
    * Without it an approval or question request has no answerer here and the turn
@@ -336,6 +345,7 @@ export async function startChannelFromStore(options: RuntimeOptions): Promise<vo
     ...(options.maxRunMs === undefined ? {} : { maxRunMs: options.maxRunMs }),
     ...(options.sessionOptions === undefined ? {} : { sessionOptions: options.sessionOptions }),
     cwd: options.cwd,
+    ...(options.attachWorkspace === undefined ? {} : { attachWorkspace: options.attachWorkspace }),
     ...(options.presets === undefined ? {} : { presets: options.presets }),
     ...(options.generations === undefined ? {} : { generations: options.generations }),
     ...(options.applyPermission === undefined ? {} : { applyPermission: options.applyPermission }),

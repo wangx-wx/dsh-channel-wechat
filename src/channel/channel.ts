@@ -94,6 +94,16 @@ export interface ChannelOptions {
   initialCursor?: string
   /** Probe whether a session already exists, so a restart resumes it. */
   sessionExists?: (sessionId: string) => Promise<boolean>
+  /**
+   * Put a session under the Workspace that owns its cwd, when one exists.
+   *
+   * The plugin creates sessions through the agent registry, which never touches
+   * the Workspace registry, so a WeChat session would otherwise sit unowned and
+   * the GUI would file it under "Ungrouped". The callback resolves the Workspace
+   * by directory and attaches the session; a directory nobody registered is left
+   * alone. Best-effort - see the peer map's note.
+   */
+  attachWorkspace?: (sessionId: string, cwd: string | undefined) => Promise<void>
   /** Pause between polls; defaults to a real timer. */
   sleep?: (ms: number) => Promise<void>
   /** Monotonic milliseconds; defaults to `Date.now`. */
@@ -345,6 +355,9 @@ export class Channel {
       ...(options.presets === undefined ? {} : { presets: options.presets }),
       ...(options.generations === undefined ? {} : { generations: options.generations }),
       ...(options.applyPermission === undefined ? {} : { applyPermission: options.applyPermission }),
+      ...(options.attachWorkspace === undefined ? {} : {
+        attachWorkspace: async (sessionId, cwd) => { await options.attachWorkspace?.(String(sessionId), cwd) },
+      }),
     })
     this.replies = new ReplyQueue({
       send: options.send,

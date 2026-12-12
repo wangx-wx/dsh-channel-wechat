@@ -2115,3 +2115,80 @@ describe('the admission gate over a real boot', () => {
     else process.env['DSH_HOME'] = previous
   }, 30_000)
 })
+
+describe('attaching a WeChat session to its Workspace', () => {
+  it('attaches a created session to the Workspace that owns the configured cwd', async () => {
+    // The plugin creates sessions through the agent registry, which never records
+    // a Workspace, so a WeChat session would otherwise sit unowned and the GUI
+    // would file it under "Ungrouped". Asserted through the real `apply`: only
+    // index.ts building the hook and reading `workspaceRegistry` proves the
+    // production wiring, because the unit suite injects the hook directly into
+    // the peer map and so cannot see whether index.ts supplies one.
+    const previous = process.env['DSH_HOME']
+    const home = tempHome('dsh-wechat-workspace-')
+    process.env['DSH_HOME'] = home
+
+    /** Session ids the Workspace was asked to attach. */
+    const attached: string[] = []
+    /** Directories the registry was asked to resolve. */
+    const resolved: string[] = []
+    const live = new Map<string, unknown>()
+    let polls = 0
+
+    vi.stubGlobal('fetch', vi.fn(async (url: string | URL | Request) => {
+      if (String(url).includes('getupdates')) {
+        polls += 1
+        return new Response(JSON.stringify({
+          ret: 0,
+          msgs: polls === 1
+            ? [{ message_id: 1, from_user_id: 'user-7', message_type: 1, context_token: 'ctx-1', item_list: [{ type: 1, text_item: { text: 'hi' } }] }]
+            : [],
+          get_updates_buf: `c${String(polls)}`,
+        }), { status: 200 })
+      }
+      return new Response(JSON.stringify({ ret: 0 }), { status: 200 })
+    }) as unknown as typeof fetch)
+
+    const ctx = new Context()
+    provideCmdline(ctx, { args: [], exit: () => {}, ready: { commit() {}, await: async () => {} } } as never)
+    await ctx.plugin(CredentialsLocal as never, {} as never)
+    await ctx.plugin(CommandRuntime)
+    ctx.provide('agentDefaultModel', {
+      currentSelection: () => ({ provider: 'deepseek-official', model: 'deepseek-v4.1-flash' }),
+    })
+    // The Workspace that owns the channel's cwd. The real registry resolves by
+    // directory; this stand-in only has to answer the one path the channel uses.
+    ctx.provide('workspaceRegistry', {
+      resolveByPath: async (path: string) => {
+        resolved.push(path)
+        return path === '/work'
+          ? { attachSession: async (sessionId: string) => { attached.push(sessionId) } }
+          : undefined
+      },
+    })
+    // A stand-in registry whose created handle carries the session header the
+    // channel reads the cwd from - the whole point of the attach.
+    ctx.provide('agents', {
+      async create({ sessionId }: { sessionId: string }) {
+        const agent = { id: sessionId, session: { id: sessionId, header: { cwd: '/work' } }, followup: () => {}, whenIdle: async () => {} }
+        live.set(sessionId, agent)
+        return { agent, dispose: async () => void live.delete(sessionId) }
+      },
+      async resume() { throw new Error('no persisted session') },
+      get: (id: string) => live.get(id),
+    })
+    await saveAccount(ctx, { botToken: 'tok-1', accountId: 'bot-9', userId: 'user-7' })
+    await mountChannel(ctx, ['cmdlineArgs', 'credentials', 'agents', 'commands', 'agentDefaultModel'], { cwd: '/work' })
+
+    try {
+      await until(async () => attached.length > 0, 3_000)
+    } finally {
+      await ctx.fiber.dispose()
+      if (previous === undefined) delete process.env['DSH_HOME']
+      else process.env['DSH_HOME'] = previous
+    }
+
+    expect(resolved).toContain('/work')
+    expect(attached).toEqual(['channel-wechat-user-7'])
+  }, 30_000)
+})

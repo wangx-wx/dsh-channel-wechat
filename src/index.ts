@@ -640,6 +640,11 @@ async function runChannel(ctx: Context, config: Config, signal: AbortSignal): Pr
     // exists", calls `create` for an id that does, and the registry rejects it -
     // dropping every inbound message for the life of the process.
     sessionExists: sessionExistsOf(ctx),
+    // WeChat sessions are created through the agent registry, which never records
+    // a Workspace, so the GUI would file every one under "Ungrouped". Attach each
+    // to the Workspace that already owns its cwd, if any; a directory nobody
+    // registered is left ungrouped rather than spawning a Workspace.
+    attachWorkspace: workspaceAttacherOf(ctx),
     // The model's answer is read from the durable `assistant/message` event, so
     // a run that does not subscribe here answers into nothing. No test that
     // calls `Channel.attach` itself can see that - only the production wiring
@@ -765,6 +770,57 @@ function sessionExistsOf(ctx: Context): (sessionId: string) => Promise<boolean> 
       // An unreadable store is not a reason to attempt a create that would throw
       // for a session that does exist; resuming reports its own failure.
       return true
+    }
+  }
+}
+
+/** The slice of a Workspace this channel attaches a session to. */
+interface WorkspaceLike {
+  /**
+   * Record a session under this Workspace when it is not already accounted.
+   * Idempotent; rejects when the session's cwd no longer matches the Workspace.
+   */
+  attachSession(sessionId: string): Promise<void>
+}
+
+/** The slice of the Workspace registry this channel reads. */
+interface WorkspaceRegistryLike {
+  /** The Workspace that owns `path`, or `undefined` when none does. */
+  resolveByPath(path: string): Promise<WorkspaceLike | undefined>
+}
+
+/**
+ * Build the "attach a session to the Workspace that owns its directory" hook.
+ *
+ * The plugin creates sessions through `ctx.agents`, which never touches the
+ * Workspace registry, so a WeChat session is unowned and the GUI files it under
+ * "Ungrouped". Resolving the Workspace that already owns the recorded cwd - and
+ * attaching the session - puts it where the user expects. A directory nobody
+ * registered is left alone: the session stays ungrouped rather than spawning a
+ * Workspace the user never asked for.
+ *
+ * Read with `get`, because a deployment that composes no Workspace registry
+ * (the headless runner) is supported; `inject` would park this row there.
+ *
+ * Failures are reported, never thrown: attaching is an organisational nicety,
+ * and losing a Workspace membership must not lose the user's reply.
+ * @param ctx - the plugin's cordis context.
+ * @returns the hook the peer map calls after a session is created or resumed.
+ */
+function workspaceAttacherOf(
+  ctx: Context,
+): (sessionId: string, cwd: string | undefined) => Promise<void> {
+  const report = reporterFor(ctx)
+  return async (sessionId, cwd) => {
+    if (cwd === undefined) return
+    const registry = ctx.get('workspaceRegistry') as WorkspaceRegistryLike | undefined
+    if (registry === undefined) return
+    try {
+      const workspace = await registry.resolveByPath(cwd)
+      if (workspace === undefined) return
+      await workspace.attachSession(sessionId)
+    } catch (error) {
+      report('workspace attach failed', { sessionId, cwd, error: String(error) })
     }
   }
 }
