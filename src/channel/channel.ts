@@ -22,9 +22,11 @@ import {
   type AgentRegistryLike,
   type PeerGenerationsLike,
 } from '../bridge/peer-map.ts'
-import { deliverInbound } from '../bridge/dispatcher.ts'
+import { deliverInbound, deliverInboundBatch, type AgentLike, type InboundInput } from '../bridge/dispatcher.ts'
 import { ReplyQueue, extractAssistantText, type ReplySender } from '../bridge/reply.ts'
 import { createOutbound } from './outbound.ts'
+import { createInboundBuffer, DEFAULT_INBOUND_DEBOUNCE_MAX_WAIT_MS, type InboundBuffer } from './inbound-buffer.ts'
+import { OutboxRouter } from '../bridge/outbox.ts'
 import { createPeerLifecycle } from './peer-lifecycle.ts'
 import { createCommandContext } from './command-context.ts'
 import { parseCommandLine } from '../bridge/commands.ts'
@@ -33,12 +35,15 @@ import { DEFAULT_TURN_SETTLE_TIMEOUT_MS, settleWithin } from './settle.ts'
 import { runLocalCommand, type LocalCommandContext } from '../bridge/local-commands.ts'
 import type { NativeCommandRow } from '../bridge/native-commands.ts'
 import type { ModelCommandContext } from '../bridge/model-commands.ts'
-import { parseInboundMessage, type InboundMedia } from '../wechat/inbound.ts'
+import { parseInboundMessage, type InboundMedia, type InboundMessage } from '../wechat/inbound.ts'
 import { presentedFilesFrom, type PresentedFile } from '../bridge/deliverables.ts'
 import type { ContentBlock } from '@deepseek-ai/dsh-llm'
 import { monitorLoop, type MonitorResponse } from './monitor.ts'
 import { resolveDirectory } from './directory.ts'
 import type { AccessPolicy } from './access.ts'
+
+/** The agent inside a handle, as much of it as this module drives. */
+type ChannelAgent = AgentLike & { whenIdle?: () => Promise<void> }
 
 /** The event surface the reply path subscribes to. */
 export interface SessionEventsLike {
@@ -136,6 +141,22 @@ export interface ChannelOptions {
   minSendIntervalMs?: number
   /** How many times a throttled reply may be retried; see `ReplyQueue`. */
   maxThrottleAttempts?: number
+  /**
+   * Debounce window for one peer's consecutive messages, in milliseconds.
+   *
+   * Positive values hold ordinary messages until the peer has been quiet this
+   * long and deliver them as one turn. Commands and card replies always bypass
+   * the buffer. Absent (or zero) disables buffering, which is what the tests
+   * that are not about debouncing use.
+   */
+  inboundDebounceMs?: number
+  /**
+   * Longest a buffered message may wait after the first one, in milliseconds.
+   *
+   * Caps the sliding window so continuous typing cannot starve the turn.
+   * Defaults to {@link DEFAULT_INBOUND_DEBOUNCE_MAX_WAIT_MS}.
+   */
+  inboundDebounceMaxWaitMs?: number
   /** Observe a handler failure; the loop continues either way. */
   onMessageError?: (error: unknown, message: unknown) => void
   /**
@@ -309,6 +330,15 @@ export class Channel {
   private readonly replies: ReplyQueue
   private readonly cards: CardAnswererLike | undefined
   private readonly tokens = new Map<string, string | undefined>()
+  /**
+   * How many delivered turns per peer currently hold the typing indicator.
+   *
+   * Messages that arrive while a turn is running are steered into it instead
+   * of waiting for it to end, so their typing lifecycles can overlap. The
+   * indicator is shown for the first hold and withdrawn only after the last
+   * one has seen the agent go idle.
+   */
+  private readonly typingHolds = new Map<string, number>()
   private readonly sessionToPeer = new Map<string, string>()
   private controller: AbortController | undefined
   private running: Promise<void> | undefined
@@ -323,6 +353,10 @@ export class Channel {
   private readonly commandWork = new Set<Promise<void>>()
   /** Turns one answer into the messages the transport accepts. */
   private readonly outbound: ReturnType<typeof createOutbound>
+  /** Holds a peer's consecutive ordinary messages into one turn; absent when disabled. */
+  private readonly inbound: InboundBuffer<unknown> | undefined
+  /** Watches the durable outbox tool calls for successful, model-authored bubbles. */
+  private readonly outbox = new OutboxRouter()
   /** Ending, moving, and cancelling a peer's conversation. */
   private readonly lifecycle: ReturnType<typeof createPeerLifecycle>
 
@@ -358,6 +392,17 @@ export class Channel {
       queue: this.replies,
       ...(options.maxMessageChars === undefined ? {} : { maxMessageChars: options.maxMessageChars }),
     })
+    const debounceMs = options.inboundDebounceMs ?? 0
+    this.inbound = debounceMs > 0
+      ? createInboundBuffer<unknown>({
+          debounceMs,
+          maxWaitMs: options.inboundDebounceMaxWaitMs ?? DEFAULT_INBOUND_DEBOUNCE_MAX_WAIT_MS,
+          onFlush: (peerId, messages) => this.flushInbound(peerId, messages),
+          onError: (error, _peerId, messages) => {
+            this.options.onMessageError?.(error, messages[messages.length - 1])
+          },
+        })
+      : undefined
     this.lifecycle = createPeerLifecycle({ peers: this.peers, sessionToPeer: this.sessionToPeer })
   }
 
@@ -381,8 +426,10 @@ export class Channel {
       onMessage: message => this.handleMessage(message),
       saveCursor: this.options.saveCursor,
       shouldStop: () => controller.signal.aborted,
-      // The peer's own queue is what serializes a conversation, so routing
-      // through it here is what keeps two of its messages from interleaving.
+      // The peer's own queue serializes delivery, not the whole turn: its slot
+      // is released once the message has reached the agent. That keeps two of
+      // its messages from being delivered out of order while letting the
+      // second one find the first turn running and be steered into it.
       serialize: async (message, work) => {
         const peerId = peerIdOf(message)
         if (peerId === undefined) return work()
@@ -391,16 +438,19 @@ export class Channel {
         // because anything queued behind that turn can never arrive. What the
         // command itself does is `handleMessage`'s decision.
         //
-        // A skill invocation is a turn, not a command, so it must be queued
-        // like one - otherwise it could interleave with the turn already
-        // running for this peer. The same predicate `handleCommand` uses
-        // decides, so the two cannot disagree about which lines are commands.
+        // A skill invocation is turn input, not a command, so it must go
+        // through the delivery queue instead of bypassing it. The same
+        // predicate `handleCommand` uses decides, so the two cannot disagree
+        // about which lines are commands.
         const text = textOf(message)
         const command = text === undefined ? undefined : parseCommandLine(text)
-        // A skill is a turn, not a command, so it must queue like one. This
-        // only classifies; running it is `handleMessage`'s job.
+        // This only classifies; running a skill is `handleMessage`'s job.
         const isSkill = command !== undefined && await isSkillInvocation(command.name, this.skillClaim(peerId))
         if (command !== undefined && !isSkill) {
+          // Arrival order: anything the debounce still holds was sent before
+          // this command. Triggered, not awaited - a command (`/stop` above
+          // all) must never wait behind a running turn.
+          void this.inbound?.flush(peerId)
           const ran = work()
           this.commandWork.add(ran)
           void ran.finally(() => this.commandWork.delete(ran))
@@ -413,10 +463,27 @@ export class Channel {
         // anything queued behind that turn can never arrive and the card would
         // deadlock the very conversation it is asking about.
         if (text !== undefined && this.cards?.addressesCard(text) === true) {
+          void this.inbound?.flush(peerId)
           const reply = work()
           this.commandWork.add(reply)
           void reply.finally(() => this.commandWork.delete(reply))
           await reply
+          return
+        }
+        // A skill invocation is a turn (so it queues like one), but its line
+        // must reach the agent unmixed: the harness recognizes the gesture by
+        // scanning the delivered message. Flush what came before it and do not
+        // let the debounce absorb it into a numbered batch.
+        if (isSkill) {
+          void this.inbound?.flush(peerId)
+        } else if (this.inbound !== undefined) {
+          // Ask access here as well as on delivery, so a refused sender never
+          // gets a buffer slot or a timer in the first place.
+          if (!this.options.access.allows(peerId)) {
+            this.options.onPeerDenied?.(peerId)
+            return
+          }
+          this.inbound.push(peerId, message)
           return
         }
         const task = this.peers.runExclusive(peerId, work)
@@ -435,6 +502,30 @@ export class Channel {
       signal: controller.signal,
     })
     return this.running
+  }
+
+  /**
+   * Queue one debounced batch as a turn, behind this peer's earlier work.
+   *
+   * `runExclusive` is the same per-peer serialization every single message
+   * went through; the batch simply takes one slot instead of one per fragment.
+   * @param peerId - the conversation the messages came from.
+   * @param messages - the raw messages collected by the debounce buffer.
+   * @returns when the batch has been handed to the agent; its turn, including
+   *   the `whenIdle` wait, is tracked in `turnWork` after that.
+   */
+  private flushInbound(peerId: string, messages: readonly unknown[]): Promise<void> {
+    const task = this.peers.runExclusive(peerId, async () => {
+      try {
+        await this.handleBatch(peerId, messages)
+      } catch (error) {
+        this.options.onMessageError?.(error, messages[messages.length - 1])
+      }
+    })
+    this.turnWork.add(task)
+    const release = (): void => { this.turnWork.delete(task) }
+    void task.then(release, release)
+    return task
   }
 
   /**
@@ -479,7 +570,13 @@ export class Channel {
   /** Wait for queued work to finish; call after {@link run} in tests. */
   async settled(): Promise<void> {
     await this.running
-    await Promise.allSettled([...this.turnWork])
+    // Flush whatever the debounce still holds: the poll loop has ended, so a
+    // timer that would fire later would be after the caller stopped waiting.
+    await this.inbound?.drain()
+    // A delivery adds its `whenIdle` wait to `turnWork` only after it hands
+    // the message to the agent. Keep taking snapshots until none is left, or
+    // an added wait could be missed and `settled()` could return mid-turn.
+    while (this.turnWork.size > 0) await Promise.allSettled([...this.turnWork])
     // Commands may still be running after the loop exits; their replies are
     // queued from inside them, so waiting for the queue first would miss them.
     await Promise.allSettled([...this.commandWork])
@@ -506,14 +603,18 @@ export class Channel {
     // would hang the shutdown on the very card being abandoned.
     this.cards?.dispose()
     this.controller?.abort()
+    // Deliver what the debounce still holds before waiting on the turns. The
+    // cursor already advanced past these messages at the transport, so WeChat
+    // will not replay them; dropping them here would lose them. `flushAll`
+    // starts every delivery synchronously, so the tasks are in `turnWork`.
+    void this.inbound?.flushAll()
     // The turns it started: each one enqueues its answer as it commits, so the
     // drain below has to run after this rather than before it.
     // Bounded, and giving up is reported: the reply is lost either way, and
-    // only that line says why the user saw nothing.
-    const pending = [...this.turnWork]
-    if (!await settleWithin(pending, this.options.turnSettleTimeoutMs ?? DEFAULT_TURN_SETTLE_TIMEOUT_MS)) {
-      this.options.onStopStalled?.(pending.length)
-    }
+    // only that line says why the user saw nothing. A delivery in flight adds
+    // its `whenIdle` wait only when it finishes, so keep snapshotting rather
+    // than miss that wait.
+    await this.settleTurnWork(this.options.turnSettleTimeoutMs ?? DEFAULT_TURN_SETTLE_TIMEOUT_MS)
     await Promise.allSettled([...this.commandWork])
     // Now the queue holds everything that will ever be queued for this run.
     await this.replies.drain()
@@ -524,7 +625,35 @@ export class Channel {
     this.controller = undefined
     await this.peers.disposeAll()
     this.tokens.clear()
+    this.typingHolds.clear()
     this.sessionToPeer.clear()
+    this.outbox.clear()
+  }
+
+  /**
+   * Wait for all tracked turn work, bounded by one overall timeout.
+   *
+   * A snapshot can miss a wait that a delivery adds when it finishes; reusing
+   * the remaining time until none is left keeps the bound and counts the work
+   * that was still there at the deadline.
+   * @param timeoutMs - the longest to wait in total.
+   * @returns true when every tracked turn settled in time.
+   */
+  private async settleTurnWork(timeoutMs: number): Promise<boolean> {
+    const deadline = Date.now() + timeoutMs
+    while (this.turnWork.size > 0) {
+      const pending = [...this.turnWork]
+      const remaining = deadline - Date.now()
+      if (remaining <= 0) {
+        this.options.onStopStalled?.(pending.length)
+        return false
+      }
+      if (!await settleWithin(pending, remaining)) {
+        this.options.onStopStalled?.(this.turnWork.size)
+        return false
+      }
+    }
+    return true
   }
 
   /**
@@ -565,6 +694,15 @@ export class Channel {
     // Only sessions this channel created are its to answer for.
     const peerId = this.sessionToPeer.get(sessionId)
     if (peerId === undefined) return
+
+    // An explicitly requested mid-turn bubble: a successful `wechat_say` tool
+    // call, never ordinary assistant narration. The text comes from the tool
+    // arguments (via the router) and shares the reply queue with final answers.
+    const outbox = this.outbox.observe(sessionId, event)
+    if (outbox !== undefined) {
+      this.enqueueReply(peerId, outbox)
+      return
+    }
 
     // A declared deliverable is a second kind of answer, alongside the model's
     // text - so it is routed before the text check, which would otherwise
@@ -696,6 +834,104 @@ export class Channel {
     return await prepare(media)
   }
 
+  /**
+   * Take one hold on a peer's typing indicator.
+   *
+   * A delivery that steers a running turn overlaps the turn it joins: the
+   * indicator must stay up until every hold has seen the agent go idle, and a
+   * second hold must not replace the first one's renewal timer. The first hold
+   * starts it; the last release withdraws it.
+   * @param peerId - the conversation the indicator belongs to.
+   */
+  private async beginTyping(peerId: string): Promise<void> {
+    const holds = (this.typingHolds.get(peerId) ?? 0) + 1
+    this.typingHolds.set(peerId, holds)
+    if (holds > 1) return
+    try {
+      // Awaited so the indicator is visible before the first model token could
+      // be. The production indicator is silent on failure because the
+      // decoration must never cost a reply; a fake that throws is a caller bug.
+      await this.options.typing?.start(peerId)
+    } catch (error) {
+      this.typingHolds.delete(peerId)
+      throw error
+    }
+  }
+
+  /**
+   * Release one hold; the last one withdraws the indicator.
+   * @param peerId - the conversation the indicator belongs to.
+   */
+  private async endTyping(peerId: string): Promise<void> {
+    const holds = this.typingHolds.get(peerId) ?? 0
+    if (holds > 1) {
+      this.typingHolds.set(peerId, holds - 1)
+      return
+    }
+    this.typingHolds.delete(peerId)
+    await this.options.typing?.stop(peerId)
+  }
+
+  /**
+   * Deliver one message to its agent, then wait for the turn off the queue.
+   *
+   * The hand-off is the whole serialized part: once it has returned, the
+   * message is in the agent's inbox, so the next same-peer message can reach
+   * the dispatcher and be steered into this turn while it is still running.
+   * The wait for `whenIdle` is tracked in `turnWork` instead, which is what
+   * keeps `settled()` and `stop()` waiting for the committed answer without
+   * holding up the next delivery.
+   * @param peerId - the conversation being answered.
+   * @param message - the raw message, for error reporting.
+   * @param agent - the agent the delivery goes to.
+   * @param deliver - the synchronous hand-off to the agent.
+   */
+  private async deliverTurn(
+    peerId: string,
+    message: unknown,
+    agent: ChannelAgent,
+    deliver: () => void,
+  ): Promise<void> {
+    await this.beginTyping(peerId)
+    try {
+      deliver()
+    } catch (error) {
+      await this.endTyping(peerId)
+      throw error
+    }
+    this.waitForTurn(peerId, message, agent)
+  }
+
+  /**
+   * Wait for a delivered turn to settle and track it in `turnWork`.
+   *
+   * `whenIdle` is whole-agent silence: while it waits, another message for the
+   * same peer must still be able to arrive and be steered, so the wait cannot
+   * own the peer's delivery slot. Errors are reported the way the in-handler
+   * wait used to report them, through `onMessageError`.
+   * @param peerId - the conversation being answered.
+   * @param message - the raw message, for error reporting.
+   * @param agent - the agent the delivery went to.
+   */
+  private waitForTurn(peerId: string, message: unknown, agent: ChannelAgent): void {
+    const wait = (async () => {
+      try {
+        await agent.whenIdle?.()
+      } finally {
+        // In `finally` because a turn that failed still has to take the
+        // indicator down; an indicator left running reads as a hung bot.
+        await this.endTyping(peerId)
+      }
+    })()
+    let tracked: Promise<void>
+    tracked = wait.catch((error: unknown) => {
+      this.options.onMessageError?.(error, message)
+    }).finally(() => {
+      this.turnWork.delete(tracked)
+    })
+    this.turnWork.add(tracked)
+  }
+
   /** Read, parse, and deliver one polled message. */
   private async handleMessage(message: unknown): Promise<void> {
     const parsed = parseInboundMessage(message as never)
@@ -754,23 +990,74 @@ export class Channel {
     const prepared = await this.prepareMedia(parsed.media)
     this.options.onTurnStarted?.()
     // Started only now: the commands and card replies above returned already,
-    // and neither is the bot working on a prompt. Awaited so the indicator is
-    // visible before the first model token could be, and silent on failure
-    // because the indicator must never cost a reply.
-    await this.options.typing?.start(parsed.peerId)
-    try {
-      deliverInbound(agentOf(handle), { ...parsed, ...prepared }, { isLive: () => this.peers.has(parsed.peerId) })
+    // and neither is the bot working on a prompt.
+    const agent = agentOf(handle)
+    await this.deliverTurn(parsed.peerId, message, agent, () => {
+      deliverInbound(agent, { ...parsed, ...prepared }, { isLive: () => this.peers.has(parsed.peerId) })
+    })
+  }
 
-      // Wait for the turn this message started. The answer is read from the
-      // committed `assistant/message`, which only exists once the turn settles,
-      // and the poll loop is detached from this work — so returning here
-      // would let the channel report itself settled with the turn still running.
-      await agentOf(handle).whenIdle?.()
-    } finally {
-      // In `finally` because a turn that failed still has to take the
-      // indicator down; an indicator left running reads as a hung bot.
-      await this.options.typing?.stop(parsed.peerId)
+  /**
+   * Deliver one debounced batch of a peer's messages as a single turn.
+   *
+   * These are only ordinary messages: commands, card replies and skill lines
+   * bypass the buffer in `serialize` using the same classification this file's
+   * single-message path uses. So a batch keeps the sequence a single message
+   * has - access gate, token, session, media, typing, one delivery (steer or
+   * followup) - and the only thing new is that the user message carries every
+   * item in arrival order. The wait for idle is scheduled after the delivery
+   * like the single-message path's, off the peer's delivery queue.
+   * @param peerId - the conversation the messages came from.
+   * @param messages - the raw messages collected by the debounce buffer.
+   */
+  private async handleBatch(peerId: string, messages: readonly unknown[]): Promise<void> {
+    const parsed: InboundMessage[] = []
+    for (const message of messages) {
+      const p = parseInboundMessage(message as never)
+      if (p === undefined) continue
+      if (!this.options.access.allows(p.peerId)) {
+        this.options.onPeerDenied?.(p.peerId)
+        continue
+      }
+      parsed.push(p)
     }
+    if (parsed.length === 0) return
+
+    // The reply must echo the newest token in the batch: it is the most recent
+    // credential the conversation issued, and the others may already be stale.
+    const last = parsed[parsed.length - 1] as InboundMessage
+    this.tokens.set(peerId, last.contextToken)
+
+    for (const p of parsed) {
+      if (p.quoted === true && p.quote === undefined) {
+        this.options.onUnreadableQuote?.(`from ${p.peerId}`)
+      }
+    }
+
+    const handle = await this.peers.sessionFor(peerId)
+    this.sessionToPeer.set(String(handle.agent.id), peerId)
+    this.peers.require(handle)
+
+    const inputs: InboundInput[] = []
+    for (const p of parsed) {
+      const prepared = await this.prepareMedia(p.media)
+      inputs.push({
+        peerId: p.peerId,
+        text: p.text,
+        contextToken: p.contextToken,
+        messageId: p.messageId,
+        ...(p.quote === undefined ? {} : { quote: p.quote }),
+        ...(p.quoted === true ? { quoted: true as const } : {}),
+        ...(prepared.parts.length === 0 ? {} : { parts: prepared.parts }),
+        ...(prepared.notes.length === 0 ? {} : { notes: prepared.notes }),
+      })
+    }
+
+    this.options.onTurnStarted?.()
+    const agent = agentOf(handle)
+    await this.deliverTurn(peerId, messages[messages.length - 1], agent, () => {
+      deliverInboundBatch(agent, inputs, { isLive: () => this.peers.has(peerId) })
+    })
   }
 }
 
@@ -786,12 +1073,6 @@ function peerIdOf(message: unknown): string | undefined {
 }
 
 /** The agent inside a handle, as this module uses it. */
-function agentOf(handle: AgentHandleLike): {
-  followup: (message: never) => void
-  whenIdle?: () => Promise<void>
-} {
-  return handle.agent as unknown as {
-    followup: (message: never) => void
-    whenIdle?: () => Promise<void>
-  }
+function agentOf(handle: AgentHandleLike): ChannelAgent {
+  return handle.agent as unknown as ChannelAgent
 }

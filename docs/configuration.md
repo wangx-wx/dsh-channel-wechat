@@ -14,6 +14,8 @@
 | `maxMessageChars` | 数字 | `2000` | 单条微信消息的字符上限。超长回复按段落/行/句子切开分多条发送；跨切分的代码围栏会自动补闭合与重开。 |
 | `minSendIntervalMs` | 数字 | `2000` | 同一 peer 两次发送的最小间隔（毫秒）。服务端对突发发送返回 `ret: -2`，调速是**主动**避免它。`0` 表示不调速。 |
 | `maxThrottleAttempts` | 数字 | `5` | 一条回复被限流（`-2`）时的重试上限，按 2s→4s→8s→16s 退避。**不占用**普通失败重试次数。 |
+| `inboundDebounceMs` | 数字 | `3000` | 同一 peer 连续普通消息的合并窗口（毫秒）。窗口内连发会合成一条提示词、一个回合；`0` 关闭。命令、卡片回复与技能调用仍然立即/bypass 处理。 |
+| `inboundDebounceMaxWaitMs` | 数字 | `10000` | 合并窗口的最长等待（自第一条消息起，毫秒）。持续输入不断重置窗口时，到点仍会送入模型。 |
 | `allow` | 字符串（一行一个 id） | 空字符串 | 允许使用这个机器人的微信账号。**留空表示只放行扫码登录的那个账号**，其他人发来的消息一律忽略（不回执，只在插件日志里记录 peer id）。填入后以名单为准，登录者不再自动放行。 |
 
 示例：
@@ -29,6 +31,8 @@
     maxMessageChars: 2000
     minSendIntervalMs: 2000
     maxThrottleAttempts: 5
+    inboundDebounceMs: 3000
+    inboundDebounceMaxWaitMs: 10000
     allow: ''
 ```
 
@@ -46,6 +50,12 @@
 `cwd` 是**默认值**，不是强制值：微信里用 `/cwd <绝对路径>` 可以按 peer 覆盖它。切换会结束当前会话、
 在新目录开始新对话，并记在 `~/.dsh/channel-wechat/peer-sessions.json` 里跨重启保留。详见
 [微信内命令](./commands.md#cwd切换工作目录)。
+
+## 入站合并与 mid-turn 气泡
+
+微信用户常把一句话拆成几条连发。`inboundDebounceMs` 让同一 peer 的连续普通消息在安静窗口内合成**一条** `user/message`（按到达顺序编号，保留每条自己的引用、媒体与 notes）打开一个回合；不开启时每条仍是独立回合。命令、卡片回复和技能调用不进入这个缓冲。
+
+模型还可以在回合进行中用 `wechat_say` 工具（参数 `{ text }`）主动发一条中途气泡。它走的是 durable 的 `tool/call` → `tool/result` 事件：只有**成功**的调用才发送，失败或被权限拒绝的调用不发声；所有气泡与最终回答共用同一出站队列（同一 peer 保序、分片、节流、重试）。普通 assistant 旁白（带 `tool-call` 的 `assistant/message`）仍按原有规则不发送。该工具只在宿主提供 `tools` 服务时注册，并且只对微信通道自己的会话生效。
 
 ## 登录凭证与状态
 

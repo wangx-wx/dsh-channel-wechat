@@ -20,6 +20,8 @@ import { apply as applyChannel, Config } from '../../src/index.ts'
 export interface RawChannelConfig {
   cwd: string
   cards?: 'wechat' | 'both'
+  inboundDebounceMs?: number
+  inboundDebounceMaxWaitMs?: number
 }
 
 /**
@@ -36,5 +38,14 @@ export function mountChannel(
   inject: readonly string[],
   config: RawChannelConfig,
 ): ReturnType<Context['plugin']> {
-  return ctx.plugin({ name: 'channel-wechat', inject, apply: applyChannel, Config }, config as never)
+  return ctx.plugin(
+    { name: 'channel-wechat', inject, apply: applyChannel, Config },
+    {
+      // The suites that predate the debounce were written against immediate
+      // delivery (their stub clocks do not advance real time). Debounce suites
+      // opt in by naming the window; the production default lives in `Config`.
+      inboundDebounceMs: 0,
+      ...config,
+    } as never,
+  )
 }

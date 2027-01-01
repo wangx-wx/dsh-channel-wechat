@@ -62,6 +62,10 @@ export interface RuntimeOptions {
   onReplyError?: (error: unknown, peerId: string, text: string) => void
   /** Longest text one message may carry; a longer reply is split. */
   maxMessageChars?: number
+  /** Debounce window for consecutive ordinary messages, in milliseconds; 0 disables. */
+  inboundDebounceMs?: number
+  /** Longest a buffered message may wait after the first one, in milliseconds. */
+  inboundDebounceMaxWaitMs?: number
   /** Smallest gap between two sends to one peer, in milliseconds. */
   minSendIntervalMs?: number
   /** How many times a throttled reply may be retried. */
@@ -324,6 +328,8 @@ export async function startChannelFromStore(options: RuntimeOptions): Promise<vo
     ...(options.initialCursor === undefined ? {} : { initialCursor: options.initialCursor }),
     ...(options.onReplyError === undefined ? {} : { onReplyError: options.onReplyError }),
     ...(options.maxMessageChars === undefined ? {} : { maxMessageChars: options.maxMessageChars }),
+    ...(options.inboundDebounceMs === undefined ? {} : { inboundDebounceMs: options.inboundDebounceMs }),
+    ...(options.inboundDebounceMaxWaitMs === undefined ? {} : { inboundDebounceMaxWaitMs: options.inboundDebounceMaxWaitMs }),
     ...(options.minSendIntervalMs === undefined ? {} : { minSendIntervalMs: options.minSendIntervalMs }),
     ...(options.maxThrottleAttempts === undefined ? {} : { maxThrottleAttempts: options.maxThrottleAttempts }),
     ...(options.onMessageError === undefined ? {} : { onMessageError: options.onMessageError }),
@@ -379,12 +385,19 @@ export async function startChannelFromStore(options: RuntimeOptions): Promise<vo
   try {
     await channel.run()
   } finally {
-    // Released with the run that owns it. The context outlives the run, so
-    // leaving this to the context's own disposal would accumulate one listener
-    // per restart, each holding an already-stopped channel.
-    unsubscribe()
-    // Sessions hold a registry slot and a write lease; leaving them behind
-    // would make the next start fail on the same peer id.
-    await channel.stop()
+    try {
+      // Stopped before the subscription is released: a turn still in flight
+      // when the loop ends can commit its answer while `stop` waits for it,
+      // and that reply is read from session events. Releasing the listener
+      // first would lose exactly the answer `stop` waited for. Sessions hold
+      // a registry slot and a write lease; leaving them behind would make the
+      // next start fail on the same peer id.
+      await channel.stop()
+    } finally {
+      // Released with the run that owns it. The context outlives the run, so
+      // leaving this to the context's own disposal would accumulate one
+      // listener per restart, each holding an already-stopped channel.
+      unsubscribe()
+    }
   }
 }
