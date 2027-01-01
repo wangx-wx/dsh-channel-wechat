@@ -9,7 +9,7 @@
 
 import { Context } from '@deepseek-ai/cordis'
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { Channel } from '../../src/channel/channel.ts'
+import { Channel, type ChannelOptions } from '../../src/channel/channel.ts'
 import type { ReplySender } from '../../src/bridge/reply.ts'
 import type { InboundMedia } from '../../src/wechat/inbound.ts'
 import type { ContentBlock } from '@deepseek-ai/dsh-llm'
@@ -112,6 +112,14 @@ function build(options: {
   typing?: { start: (peerId: string) => Promise<void>; stop: (peerId: string) => Promise<void> }
   /** Longest text one message may carry; a longer reply is split. */
   maxMessageChars?: number
+  /** How long a state-1 snapshot is held for its finishing update. */
+  inboundGeneratingWaitMs?: number
+  /** Override the poll, for tests whose wire changes while the loop runs. */
+  poll?: ChannelOptions['poll']
+  /** Sleep used by the loop; default advances the fake clock without waiting. */
+  sleep?: (ms: number) => Promise<void>
+  /** Observes the content-free wire trace. */
+  onInboundTrace?: (trace: unknown) => void
   /** Whether a `/name` line names a skill, so it is delivered rather than answered. */
   claimsSkill?: (name: string, agent: unknown, cwd: string | undefined) => Promise<boolean>
   /**
@@ -134,16 +142,16 @@ function build(options: {
   const channel = new Channel({
     access: openAccess(),
     registry: options.registry.registry as never,
-    poll: async (cursor) => {
+    poll: options.poll ?? (async (cursor) => {
       polls.push(cursor)
       pollsDone += 1
       return pollsDone === 1
         ? { msgs: options.messages ?? [], get_updates_buf: 'c1' }
         : { msgs: [], get_updates_buf: 'c1' }
-    },
+    }),
     send: options.send ?? (async (peerId, text, token) => void sent.push({ peerId, text, token })),
     saveCursor: async () => {},
-    sleep: async (ms: number) => { clock += ms },
+    sleep: options.sleep ?? (async (ms: number) => { clock += ms }),
     now: () => clock,
     pollTimeoutMs: 1_000,
     maxRunMs: 2_000,
@@ -165,6 +173,8 @@ function build(options: {
     sessionExists: async sessionId => options.registry.exists(sessionId),
     ...(options.models === undefined ? {} : { models: options.models }),
     ...(options.maxMessageChars === undefined ? {} : { maxMessageChars: options.maxMessageChars }),
+    ...(options.inboundGeneratingWaitMs === undefined ? {} : { inboundGeneratingWaitMs: options.inboundGeneratingWaitMs }),
+    ...(options.onInboundTrace === undefined ? {} : { onInboundTrace: options.onInboundTrace }),
     ...(options.claimsSkill === undefined ? {} : { claimsSkill: options.claimsSkill }),
   })
   channels.push(channel)
@@ -1482,3 +1492,138 @@ describe('sending a long answer', () => {
     expect(sent.map(entry => entry.text)).toEqual(['short answer'])
   })
 })
+
+/** Wait for a real timer in tests whose wire advances while the loop is alive. */
+function wait(ms: number): Promise<void> {
+  return new Promise(resolve => setTimeout(resolve, ms))
+}
+
+function wire(text: string, messageId = 1, token = 'ctx-1', from = 'user-7') {
+  return {
+    message_id: messageId,
+    from_user_id: from,
+    message_type: 1,
+    context_token: token,
+    item_list: [{ type: 1, text_item: { text } }],
+  }
+}
+
+describe('a message the server is still generating (message_state 1)', () => {
+  const partial = (text: string, messageId = 1) => ({ ...wire(text, messageId), message_state: 1 })
+  const finished = (text: string, messageId = 1) => ({ ...wire(text, messageId), message_state: 2 })
+
+  /** A live queue behind the poll: messages can land while the loop is running. */
+  function livePoll() {
+    const queue: unknown[] = []
+    let polls = 0
+    return {
+      queue,
+      count: () => polls,
+      poll: async () => {
+        polls += 1
+        return { msgs: queue.splice(0), get_updates_buf: `c${polls}` }
+      },
+    }
+  }
+
+  const liveOptions = {
+    sleep: async () => { await wait(5) },
+    pollTimeoutMs: 1_000,
+    maxRunMs: 60_000,
+  } as const
+
+  it('holds the partial snapshot and delivers only the finished update, once', async () => {
+    // The cursor is saved before parsing, so dropping state 1 outright loses
+    // the message if FINISH never comes. Holding it by message id and letting
+    // FINISH take over is the fix; the partial text must not reach the model.
+    const f = fakeRegistry()
+    const live = livePoll()
+    live.queue.push(partial('半截', 1))
+    const { channel } = build({
+      registry: f,
+      poll: live.poll,
+      ...liveOptions,
+      inboundGeneratingWaitMs: 300,
+    })
+    const running = channel.run()
+    try {
+      await until(() => live.count() >= 2)
+      await wait(40)
+      expect(f.followed).toEqual([])
+
+      live.queue.push(finished('完整的转写', 1))
+      await until(() => f.followed.length === 1)
+      expect(f.followed).toEqual([{ sessionId: 'channel-wechat-user-7', text: '完整的转写' }])
+
+      // The hold was cancelled by the finished update: its timer must not
+      // deliver the old snapshot as a second turn after the wait expires.
+      await wait(350)
+      expect(f.followed).toHaveLength(1)
+    } finally {
+      await channel.stop()
+      await running
+    }
+  })
+
+  it('delivers the newest partial snapshot once when no finished update ever arrives', async () => {
+    const f = fakeRegistry()
+    const live = livePoll()
+    live.queue.push(partial('最', 1), partial('最新的那段话', 1))
+    const { channel } = build({ registry: f, poll: live.poll, ...liveOptions, inboundGeneratingWaitMs: 80 })
+    const running = channel.run()
+    try {
+      await until(() => f.followed.length === 1, 2_000)
+      expect(f.followed).toEqual([{ sessionId: 'channel-wechat-user-7', text: '最新的那段话' }])
+      // The hold fired once; nothing is left to duplicate the delivery.
+      await wait(200)
+      expect(f.followed).toHaveLength(1)
+    } finally {
+      await channel.stop()
+      await running
+    }
+  })
+
+  it('flushes a held snapshot on stop rather than leaving it unsent', async () => {
+    // Stopping is the last chance: the cursor is already past this message.
+    const f = fakeRegistry()
+    const live = livePoll()
+    live.queue.push(partial('还没等到完成态', 1))
+    const { channel } = build({ registry: f, poll: live.poll, ...liveOptions, inboundGeneratingWaitMs: 5_000 })
+    const running = channel.run()
+    try {
+      await until(() => live.count() >= 2)
+      await wait(20)
+      expect(f.followed).toEqual([])
+      await channel.stop()
+      await running
+      expect(f.followed).toEqual([{ sessionId: 'channel-wechat-user-7', text: '还没等到完成态' }])
+    } finally {
+      await channel.stop()
+      await running
+    }
+  })
+
+  it('logs the wire shape, enums and field names without the text itself', async () => {
+    const f = fakeRegistry()
+    const seen: unknown[] = []
+    const { channel } = build({
+      registry: f,
+      messages: [{
+        ...wire('这是不该写入日志的原文', 1),
+        message_state: 2,
+        item_list: [{ type: 3, is_completed: true, voice_item: { text: '这是不该写入日志的转写', encode_type: 7 } }],
+      }],
+      onInboundTrace: trace => seen.push(trace),
+    })
+    await channel.run()
+    await channel.settled()
+
+    expect(seen).toHaveLength(1)
+    const text = JSON.stringify(seen)
+    expect(text).not.toContain('这是不该写入日志')
+    expect(text).toContain('voiceTextLength')
+    expect(text).toContain('"messageState":2')
+    expect(text).toContain('"type":3')
+  })
+})
+

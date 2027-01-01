@@ -14,6 +14,7 @@
 | `maxMessageChars` | 数字 | `2000` | 单条微信消息的字符上限。超长回复按段落/行/句子切开分多条发送；跨切分的代码围栏会自动补闭合与重开。 |
 | `minSendIntervalMs` | 数字 | `2000` | 同一 peer 两次发送的最小间隔（毫秒）。服务端对突发发送返回 `ret: -2`，调速是**主动**避免它。`0` 表示不调速。 |
 | `maxThrottleAttempts` | 数字 | `5` | 一条回复被限流（`-2`）时的重试上限，按 2s→4s→8s→16s 退避。**不占用**普通失败重试次数。 |
+| `inboundTrace` | 布尔 | `false` | 诊断开关：每条 getUpdates 入站写一行**不含正文**的形态（message_type/state、item type 和字段名、文本长度）。用于查「消息没到 session」是哪个形态/state，不记正文和 token。 |
 | `allow` | 字符串（一行一个 id） | 空字符串 | 允许使用这个机器人的微信账号。**留空表示只放行扫码登录的那个账号**，其他人发来的消息一律忽略（不回执，只在插件日志里记录 peer id）。填入后以名单为准，登录者不再自动放行。 |
 
 示例：
@@ -29,6 +30,7 @@
     maxMessageChars: 2000
     minSendIntervalMs: 2000
     maxThrottleAttempts: 5
+    inboundTrace: false
     allow: ''
 ```
 

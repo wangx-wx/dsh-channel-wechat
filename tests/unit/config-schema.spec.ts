@@ -114,3 +114,10 @@ describe('the fields the GUI form is built from', () => {
     expect(field('permission')?.meta.default).toBe('workspace-write')
   })
 })
+
+describe('the inbound trace field', () => {
+  it('keeps inbound tracing off by default and exposes it as a volatile switch', () => {
+    expect(field('inboundTrace')?.meta.volatile).toBe(true)
+    expect(field('inboundTrace')?.meta.default).toBe(false)
+  })
+})

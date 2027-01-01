@@ -33,7 +33,14 @@ import { DEFAULT_TURN_SETTLE_TIMEOUT_MS, settleWithin } from './settle.ts'
 import { runLocalCommand, type LocalCommandContext } from '../bridge/local-commands.ts'
 import type { NativeCommandRow } from '../bridge/native-commands.ts'
 import type { ModelCommandContext } from '../bridge/model-commands.ts'
-import { parseInboundMessage, type InboundMedia } from '../wechat/inbound.ts'
+import {
+  parseInboundMessage,
+  traceInboundMessage,
+  type InboundMedia,
+  type InboundMessage,
+  type InboundWireTrace,
+} from '../wechat/inbound.ts'
+import { MessageState, MessageType } from '../wechat/types.ts'
 import { presentedFilesFrom, type PresentedFile } from '../bridge/deliverables.ts'
 import type { ContentBlock } from '@deepseek-ai/dsh-llm'
 import { monitorLoop, type MonitorResponse } from './monitor.ts'
@@ -136,6 +143,20 @@ export interface ChannelOptions {
   minSendIntervalMs?: number
   /** How many times a throttled reply may be retried; see `ReplyQueue`. */
   maxThrottleAttempts?: number
+  /**
+   * How long a message still marked GENERATING is held for its finished update,
+   * in milliseconds.
+   *
+   * The poll cursor is saved before a handler sees the message, so skipping a
+   * state-1 snapshot outright would lose the message if the server never sends
+   * a finished copy. The latest snapshot is keyed by message id; the finished
+   * update cancels the hold, and if none arrives this wait promotes the last
+   * snapshot to finished rather than staying silent. Defaults to
+   * {@link DEFAULT_INBOUND_GENERATING_WAIT_MS}.
+   */
+  inboundGeneratingWaitMs?: number
+  /** Observe a content-free description of every polled message, for diagnosis. */
+  onInboundTrace?: (trace: InboundWireTrace) => void
   /** Observe a handler failure; the loop continues either way. */
   onMessageError?: (error: unknown, message: unknown) => void
   /**
@@ -297,6 +318,15 @@ export interface ChannelOptions {
 }
 
 /**
+ * Default longest wait for a GENERATING message's finished update.
+ *
+ * Covers the server finishing a transcript
+ * the message already says is being generated. Bounded so a lost FINISH costs
+ * the user a delay, not the message.
+ */
+export const DEFAULT_INBOUND_GENERATING_WAIT_MS = 10_000
+
+/**
  * One WeChat conversation set, and the loop that feeds it.
  *
  * A peer's context token is remembered as its message arrives, because the
@@ -323,6 +353,16 @@ export class Channel {
   private readonly commandWork = new Set<Promise<void>>()
   /** Turns one answer into the messages the transport accepts. */
   private readonly outbound: ReturnType<typeof createOutbound>
+  /**
+   * Latest snapshot of each message the server reported as GENERATING, by peer
+   * and message id. The finished update (or the wait below) takes it out.
+   */
+  private readonly generating = new Map<string, {
+    peerId: string
+    message: unknown
+    timer: ReturnType<typeof setTimeout>
+    firstAt: number
+  }>()
   /** Ending, moving, and cancelling a peer's conversation. */
   private readonly lifecycle: ReturnType<typeof createPeerLifecycle>
 
@@ -361,6 +401,68 @@ export class Channel {
     this.lifecycle = createPeerLifecycle({ peers: this.peers, sessionToPeer: this.sessionToPeer })
   }
 
+  /**
+   * Hold the latest snapshot of a message the server says is still generating.
+   *
+   * One message can be pushed more than once while its text is being produced;
+   * the hold updates to the newest snapshot and keeps the original deadline so
+   * repeated snapshots cannot postpone delivery forever.
+   */
+  private holdGenerating(key: string, peerId: string, message: unknown): void {
+    const wait = Math.max(0, this.options.inboundGeneratingWaitMs ?? DEFAULT_INBOUND_GENERATING_WAIT_MS)
+    const previous = this.generating.get(key)
+    if (previous !== undefined) clearTimeout(previous.timer)
+    const firstAt = previous?.firstAt ?? Date.now()
+    const timer = setTimeout(() => {
+      const current = this.generating.get(key)
+      if (current === undefined || current.message !== message) return
+      this.generating.delete(key)
+      this.promoteGenerating(peerId, message)
+    }, Math.max(0, firstAt + wait - Date.now()))
+    timer.unref?.()
+    this.generating.set(key, { peerId, message, timer, firstAt })
+  }
+
+  /** Cancel the hold for a message whose finished copy is being delivered. */
+  private dropGenerating(key: string): void {
+    const held = this.generating.get(key)
+    if (held === undefined) return
+    clearTimeout(held.timer)
+    this.generating.delete(key)
+  }
+
+  /**
+   * Deliver the last snapshot of a message whose finished update never came.
+   *
+   * Only `message_state` changes, to the value the finished copy would have;
+   * the snapshot is then handled like any other delivered message (access,
+   * commands, a session, the peer queue). Delivery is detached and tracked in
+   * `turnWork` exactly as a normal polled message is.
+   */
+  private promoteGenerating(peerId: string, message: unknown): void {
+    const promoted = { ...(message as Record<string, unknown>), message_state: MessageState.FINISH }
+    const work = async (): Promise<void> => {
+      try {
+        await this.handleMessage(promoted)
+      } catch (error) {
+        this.options.onMessageError?.(error, promoted)
+      }
+    }
+    const task = this.peers.runExclusive(peerId, work)
+    this.turnWork.add(task)
+    void task.finally(() => { this.turnWork.delete(task) })
+  }
+
+  /** Treat every held snapshot as final; called when stopping cannot wait. */
+  private flushGenerating(): void {
+    const held = [...this.generating.values()]
+    this.generating.clear()
+    for (const entry of held) {
+      clearTimeout(entry.timer)
+      this.promoteGenerating(entry.peerId, entry.message)
+    }
+  }
+
   /** Poll until stopped. Resolves when the loop has exited. */
   async run(): Promise<void> {
     if (this.running !== undefined) return this.running
@@ -384,8 +486,24 @@ export class Channel {
       // The peer's own queue is what serializes a conversation, so routing
       // through it here is what keeps two of its messages from interleaving.
       serialize: async (message, work) => {
+        if (typeof message === 'object' && message !== null) {
+          this.options.onInboundTrace?.(traceInboundMessage(message as never))
+        }
+        const inProgress = generatingInboundOf(message)
+        if (inProgress !== undefined) {
+          if (!this.options.access.allows(inProgress.peerId)) {
+            this.options.onPeerDenied?.(inProgress.peerId)
+            return
+          }
+          this.holdGenerating(inProgress.key, inProgress.peerId, message)
+          return
+        }
         const peerId = peerIdOf(message)
         if (peerId === undefined) return work()
+        // A finished update of the same message cancels its generating hold;
+        // this copy goes through the ordinary delivery path below.
+        const identity = inboundMessageKeyOf(peerId, message)
+        if (identity !== undefined) this.dropGenerating(identity)
         // This hook decides *queuing*, not routing: a command must run
         // immediately rather than behind the turn it may be intended to stop,
         // because anything queued behind that turn can never arrive. What the
@@ -506,6 +624,7 @@ export class Channel {
     // would hang the shutdown on the very card being abandoned.
     this.cards?.dispose()
     this.controller?.abort()
+    this.flushGenerating()
     // The turns it started: each one enqueues its answer as it commits, so the
     // drain below has to run after this rather than before it.
     // Bounded, and giving up is reported: the reply is lost either way, and
@@ -783,6 +902,30 @@ function textOf(message: unknown): string | undefined {
 function peerIdOf(message: unknown): string | undefined {
   const parsed = parseInboundMessage(message as never)
   return parsed?.peerId
+}
+
+/** Stable identity for one inbound message while its state changes. */
+function inboundMessageKeyOf(peerId: string, message: unknown): string | undefined {
+  if (typeof message !== 'object' || message === null) return undefined
+  const raw = message as { message_id?: unknown; seq?: unknown; client_id?: unknown }
+  const id = raw.message_id ?? raw.seq ?? raw.client_id
+  if (typeof id !== 'number' && typeof id !== 'string') return undefined
+  return `${peerId}\u0000${String(id)}`
+}
+
+/**
+ * Recognize a user message still marked GENERATING before parsing would
+ * reject it. Its peer and id are needed to hold it until the finished update.
+ */
+function generatingInboundOf(message: unknown): { key: string; peerId: string } | undefined {
+  if (typeof message !== 'object' || message === null) return undefined
+  const raw = message as { message_type?: unknown; message_state?: unknown; from_user_id?: unknown }
+  if (raw.message_state !== MessageState.GENERATING) return undefined
+  if (raw.message_type === MessageType.BOT) return undefined
+  const peerId = typeof raw.from_user_id === 'string' ? raw.from_user_id.trim() : ''
+  if (peerId === '') return undefined
+  const key = inboundMessageKeyOf(peerId, message)
+  return key === undefined ? undefined : { key, peerId }
 }
 
 /** The agent inside a handle, as this module uses it. */
