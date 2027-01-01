@@ -87,8 +87,9 @@
 - **等待必须有界**。持有者可能卡死或根本不在本进程；无界等待会把「这条消息没回复」变成「这个通道永远
   没回复」。
 
-**代价（记录在案）**：微信与 GUI 变成**同一段对话的两个入口**，用户在同一时刻两边发消息会被
-`whenIdle` 的整-agent 静默语义串行化（后发的等前一轮结束）。这是用户明确选择的取舍。
+**代价（记录在案）**：微信与 GUI 变成**同一段对话的两个入口**，用户在同一时刻两边发消息时：
+agent 正 `running` 的，微信消息以 `steer` 进入当前回合的下一步（模型可以把补充并入这一轮的回答）；
+`idle` 时才 `followup` 开新轮。微信自己的多条消息仍由 peer 队列串行。这是用户明确选择的取舍。
 
 **凭据结构判定，不 import**：错误按 `name === 'SessionAlreadyOwnedError'` 或消息文本识别，因为该错误类
 属于本插件刻意不依赖的 persistence 包，且要允许挂载别的 backend。
@@ -98,6 +99,34 @@
 `tests/integration/channel-composition.spec.ts`「continues a session another owner already holds open」。
 实测：`~/.dsh/channel-wechat/log/channel-wechat-2026-10-24.log` 两次重启各一行该错误，
 GUI Local Storage 的 `dsh.sessions.current` 指向同一 `~g12`。
+
+### 入站投递：running 用 `steer`，idle 用 `followup`
+
+**规则**：`deliverInbound` 与 `deliverInboundBatch` 都在发送前读 `agent.status`：`running` → `agent.steer(message)`
+（进当前回合的下一步，模型可把补充并入回答）；否则 → `agent.followup(message)`（与以前一样开新轮）。
+`inject` 不唤醒 driver，永不使用。命令、卡片回复、skill 的 bypass 在 channel 层先于 dispatcher，不受影响；
+一个批次的到达顺序由 `buildBatchedUserMessage` 保持，整批只发一次 `steer`。
+
+**竞态**：读 `status` 到调用发送之间没有 `await`（两者都是同步的）。即使状态在这之间变了也不丢：
+DSH 的 `steer` 在 driver idle 时会开一轮（`next-step` + wakeup，claim 先取 `next-step`），`followup` 在
+driver running 时是 `next-turn` 队列项、当前轮 loop 会 claim。
+
+还有一个真实的窄窗（已用真实 loop 复现）：DSH 在最后一次 inbox 检查之后、`setPhase(idle)` 之前仍报
+`running`；此时 `steer` 只把消息放进 `next-step`，退出的 driver 不会再来 claim，消息就停在 idle agent 的
+inbox 里。`sendToAgent` 因此在 `steer` 后排队一个 microtask：如果那时 `status` 已是 `idle` 且
+`inbox.nextStep` 里仍有这条消息（按 message id），就 `inbox.remove` 后 `followup(message)` —— 不丢、
+不重复（已被 claim 的消息不在 nextStep 里，不会触发）。
+
+依据：
+`@deepseek-ai/dsh-agent-loop` 的 `agent.ts`（`send`/`steer`/`followup`/`wakeDriver`）与 `inbox.ts` 的 `claim`
+（devDeps 0.2.0-rc.1 与本机 0.3.0-rc.3 同语义）。
+测试：`tests/unit/dispatcher.spec.ts` 的状态翻转、wind-down 回收与“已 claim 不重发”用例；
+`tests/integration/channel-real-loop.spec.ts`「a steer whose status read went stale」在真实 loop 上证明 idle
+的 `steer` 会开轮，并在 `turn/end` 的 microtask 里复现、验证了 wind-down 回收；
+`tests/integration/channel.spec.ts`「steering a running turn through the real apply」证明真实 `apply`
+的单条与 debounce 批次两条路都走 `steer`。
+
+**依据**：`src/bridge/dispatcher.ts` 的 `sendToAgent`、`AgentLike`。
 
 ### 回复读的是 durable `assistant/message` 事件
 

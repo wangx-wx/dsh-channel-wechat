@@ -2,8 +2,9 @@
  * Injecting one WeChat message into its session.
  *
  * The message is built as a real `UserMessage` so it is durable and visible to
- * the model, and delivered through `followup` — the one of the three send
- * methods that starts a turn and can therefore produce a reply.
+ * the model, and delivered through `followup` when the agent is idle or
+ * `steer` when a turn is running so the supplement can join that turn's next
+ * step.
  *
  * The source kind is pinned deliberately: the plan chose `user`, which means a
  * WeChat message inherits the authority and the local-timezone behaviour that
@@ -12,7 +13,9 @@
  */
 
 import { describe, expect, it } from 'vitest'
+import type { UserMessage } from '@deepseek-ai/dsh-llm'
 import { buildBatchedUserMessage, buildUserMessage, deliverInbound, deliverInboundBatch } from '../../src/bridge/dispatcher.ts'
+import type { AgentLike } from '../../src/bridge/dispatcher.ts'
 
 describe('delivering a message that quoted another', () => {
   it('puts the quoted text in the message, before the reply', () => {
@@ -199,39 +202,172 @@ describe('building the message', () => {
 })
 
 describe('delivering to the agent', () => {
-  it('uses followup, which is the only send that can produce a reply', async () => {
-    // `steer` interrupts the current turn and `inject` never starts one, so
-    // either would leave the user with no answer at all.
-    const sent: unknown[] = []
-    const agent = { followup: (message: unknown) => void sent.push(message), steer: () => {}, inject: () => {} }
+  it('starts the next turn with followup when the agent is idle', () => {
+    const { agent, sent } = recordingAgent('idle')
 
-    deliverInbound(agent as never, { peerId: 'user-7', text: 'hi', contextToken: undefined, messageId: 1 })
+    deliverInbound(agent, { peerId: 'user-7', text: 'hi', contextToken: undefined, messageId: 1 })
 
-    expect(sent).toHaveLength(1)
-    expect((sent[0] as { content: unknown }).content).toEqual([{ type: 'text', text: 'hi' }])
+    expect(sent.map(entry => entry.via)).toEqual(['followup'])
+    expect(sent[0]?.message.content).toEqual([{ type: 'text', text: 'hi' }])
+  })
+
+  it('steers the running turn so the supplement can join its next step', () => {
+    // `inject` never wakes a driver and would leave an idle user waiting; the
+    // running case is the one where steering is the useful send.
+    const { agent, sent } = recordingAgent('running')
+
+    deliverInbound(agent, { peerId: 'user-7', text: 'hi', contextToken: undefined, messageId: 1 })
+
+    expect(sent.map(entry => entry.via)).toEqual(['steer'])
+    expect(sent[0]?.message.content).toEqual([{ type: 'text', text: 'hi' }])
+  })
+
+  it('still delivers when the turn ends after the running status was read', () => {
+    // The gap between reading `status` and calling the send cannot lose the
+    // message: in DSH a steer on an idle driver starts a turn (`wakeDriver` in
+    // @deepseek-ai/dsh-agent-loop sends it to next-step with wakeup).
+    const sent: string[] = []
+    let status: 'idle' | 'running' = 'running'
+    let turns = 0
+    const agent: AgentLike = {
+      get status() {
+        const seen = status
+        status = 'idle'
+        return seen
+      },
+      followup: (message: UserMessage) => void sent.push(`followup:${textOf(message)}`),
+      steer: (message: UserMessage) => {
+        sent.push(`steer:${textOf(message)}`)
+        if (status === 'idle') turns += 1
+      },
+    }
+
+    deliverInbound(agent, { peerId: 'user-7', text: 'late supplement', contextToken: undefined, messageId: 1 })
+
+    expect(sent).toEqual(['steer:late supplement'])
+    expect(turns).toBe(1)
+  })
+
+  it('still delivers when a turn starts after the idle status was read', () => {
+    // Followup while a driver is running is a next-turn item, not a lost one:
+    // the driver's turn loop claims it after the current turn ends.
+    const sent: string[] = []
+    let status: 'idle' | 'running' = 'idle'
+    const agent: AgentLike = {
+      get status() {
+        const seen = status
+        status = 'running'
+        return seen
+      },
+      followup: (message: UserMessage) => void sent.push(`followup:${textOf(message)}`),
+      steer: () => { throw new Error('steer must not be chosen on an idle read') },
+    }
+
+    deliverInbound(agent, { peerId: 'user-7', text: 'early supplement', contextToken: undefined, messageId: 1 })
+
+    expect(sent).toEqual(['followup:early supplement'])
+  })
+
+  it('re-delivers a steer left parked by a driver that was already winding down', async () => {
+    // DSH keeps reporting `running` until a microtask after its last inbox
+    // check. A steer in that gap is queued in next-step with nobody left to
+    // wake for it. Once the agent is idle, the queued re-check must move the
+    // message back into a deliverable follow-up, exactly once.
+    const sent: { via: 'followup' | 'steer'; message: UserMessage }[] = []
+    const pending: UserMessage[] = []
+    let status: 'idle' | 'running' = 'running'
+    const agent: AgentLike = {
+      get status() { return status },
+      inbox: {
+        get nextStep() { return pending },
+        remove(id) {
+          const index = pending.findIndex(message => message.id === id)
+          if (index < 0) return false
+          pending.splice(index, 1)
+          return true
+        },
+      },
+      followup: message => {
+        sent.push({ via: 'followup', message })
+        status = 'running'
+      },
+      steer: message => {
+        sent.push({ via: 'steer', message })
+        pending.push(message)
+        status = 'idle'
+      },
+    }
+
+    deliverInbound(agent, { peerId: 'user-7', text: 'late supplement', contextToken: undefined, messageId: 1 })
+    expect(sent.map(entry => entry.via)).toEqual(['steer'])
+    expect(pending).toHaveLength(1)
+
+    await Promise.resolve()
+
+    expect(sent.map(entry => entry.via)).toEqual(['steer', 'followup'])
+    expect(sent[1]?.message).toBe(sent[0]?.message)
+    expect(pending).toEqual([])
+    expect(status).toBe('running')
+  })
+
+  it('does not re-deliver a steer that the running driver already claimed', async () => {
+    const followed: string[] = []
+    let status: 'idle' | 'running' = 'running'
+    const agent: AgentLike = {
+      get status() { return status },
+      inbox: {
+        nextStep: [],
+        remove: () => { throw new Error('nothing is parked, so nothing is removed') },
+      },
+      followup: message => void followed.push(textOf(message)),
+      steer: () => { status = 'idle' },
+    }
+
+    deliverInbound(agent, { peerId: 'user-7', text: 'already claimed', contextToken: undefined, messageId: 1 })
+    await Promise.resolve()
+
+    expect(followed).toEqual([])
   })
 
   it('refuses to deliver when the agent is no longer the live one', () => {
     // Delivery into a disposed agent is accepted and dropped, so a caller that
     // does not check first cannot tell a delivered message from a lost one.
-    const agent = { followup: () => {}, steer: () => {}, inject: () => {} }
+    const { agent } = recordingAgent('idle')
 
-    expect(() => deliverInbound(agent as never, { peerId: 'user-7', text: 'hi', contextToken: undefined, messageId: 1 }, {
+    expect(() => deliverInbound(agent, { peerId: 'user-7', text: 'hi', contextToken: undefined, messageId: 1 }, {
       isLive: () => false,
     })).toThrow(/no longer live/u)
   })
 
   it('delivers when the liveness check passes', () => {
-    const sent: unknown[] = []
-    const agent = { followup: (message: unknown) => void sent.push(message), steer: () => {}, inject: () => {} }
+    const { agent, sent } = recordingAgent('idle')
 
-    deliverInbound(agent as never, { peerId: 'user-7', text: 'hi', contextToken: undefined, messageId: 1 }, {
+    deliverInbound(agent, { peerId: 'user-7', text: 'hi', contextToken: undefined, messageId: 1 }, {
       isLive: () => true,
     })
 
     expect(sent).toHaveLength(1)
   })
 })
+
+/** A fake DSH agent that records which send method each delivery used. */
+function recordingAgent(status: 'idle' | 'running') {
+  const sent: { via: 'followup' | 'steer'; message: UserMessage }[] = []
+  const agent: AgentLike = {
+    status,
+    followup: message => void sent.push({ via: 'followup', message }),
+    steer: message => void sent.push({ via: 'steer', message }),
+  }
+  return { agent, sent }
+}
+
+/** The text of a composed message, for readable assertions. */
+function textOf(message: UserMessage): string {
+  return message.content
+    .filter((block): block is { type: 'text'; text: string } => block.type === 'text')
+    .map(block => block.text)
+    .join('')
+}
 
 describe('text the agent can actually use', () => {
   it('does not send an empty text block', () => {
@@ -284,15 +420,26 @@ describe('a debounced batch of messages', () => {
     expect(message.content.slice(1)).toEqual([first, second])
   })
 
-  it('delivers the batch through one followup and refuses when the agent is dead', () => {
-    const sent: unknown[] = []
-    const agent = { followup: (message: unknown) => void sent.push(message) }
+  it('delivers an idle batch through one followup, with every item in arrival order', () => {
+    const { agent, sent } = recordingAgent('idle')
 
-    deliverInboundBatch(agent as never, [one, two], { isLive: () => true })
-    expect(sent).toHaveLength(1)
-    expect((sent[0] as { content: unknown }).content).toEqual(buildBatchedUserMessage([one, two]).content)
+    deliverInboundBatch(agent, [one, two], { isLive: () => true })
 
-    expect(() => deliverInboundBatch(agent as never, [one, two], { isLive: () => false }))
+    expect(sent.map(entry => entry.via)).toEqual(['followup'])
+    expect(sent[0]?.message.content).toEqual(buildBatchedUserMessage([one, two]).content)
+
+    expect(() => deliverInboundBatch(agent, [one, two], { isLive: () => false }))
       .toThrow(/no longer live/u)
+  })
+
+  it('steers a running batch once, with every item in arrival order', () => {
+    const { agent, sent } = recordingAgent('running')
+
+    deliverInboundBatch(agent, [one, two], { isLive: () => true })
+
+    expect(sent.map(entry => entry.via)).toEqual(['steer'])
+    expect(textOf(sent[0]!.message)).toBe(
+      '（同一用户连发 2 条消息）\n1. 帮我看看\n2. [引用] 报错原文\n   这个报错',
+    )
   })
 })

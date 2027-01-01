@@ -9,7 +9,7 @@
                          └─ bridge/：消息分发、回复、命令、卡片、文件
 ```
 
-- 入站消息由 `agent.followup()` 注入 DSH 会话。
+- 入站消息在 agent 空闲时由 `agent.followup()` 开新轮；正 `running` 时用 `agent.steer()` 进当前轮的下一步。
 - 出站回复读取 `session/event` 的 durable `assistant/message` 事件，再调用微信发送接口。
 - 一轮对话期间通过 `getconfig` 取得的票据周期上报 `sendtyping`，让微信显示「对方正在输入」；票据缺失或失败时静默跳过。
 - 会话 id 是 peer 的纯函数；`/new` 通过代次创建新会话，旧记录不会删除。

@@ -22,7 +22,7 @@ import {
   type AgentRegistryLike,
   type PeerGenerationsLike,
 } from '../bridge/peer-map.ts'
-import { deliverInbound, deliverInboundBatch, type InboundInput } from '../bridge/dispatcher.ts'
+import { deliverInbound, deliverInboundBatch, type AgentLike, type InboundInput } from '../bridge/dispatcher.ts'
 import { ReplyQueue, extractAssistantText, type ReplySender } from '../bridge/reply.ts'
 import { createOutbound } from './outbound.ts'
 import { createInboundBuffer, DEFAULT_INBOUND_DEBOUNCE_MAX_WAIT_MS, type InboundBuffer } from './inbound-buffer.ts'
@@ -875,9 +875,9 @@ export class Channel {
    * These are only ordinary messages: commands, card replies and skill lines
    * bypass the buffer in `serialize` using the same classification this file's
    * single-message path uses. So a batch keeps the sequence a single message
-   * has - access gate, token, session, media, typing, one followup, wait for
-   * idle - and the only thing new is that the user message carries every item
-   * in arrival order.
+   * has - access gate, token, session, media, typing, one delivery (steer or
+   * followup), wait for idle - and the only thing new is that the user message
+   * carries every item in arrival order.
    * @param peerId - the conversation the messages came from.
    * @param messages - the raw messages collected by the debounce buffer.
    */
@@ -949,12 +949,6 @@ function peerIdOf(message: unknown): string | undefined {
 }
 
 /** The agent inside a handle, as this module uses it. */
-function agentOf(handle: AgentHandleLike): {
-  followup: (message: never) => void
-  whenIdle?: () => Promise<void>
-} {
-  return handle.agent as unknown as {
-    followup: (message: never) => void
-    whenIdle?: () => Promise<void>
-  }
+function agentOf(handle: AgentHandleLike): AgentLike & { whenIdle?: () => Promise<void> } {
+  return handle.agent as unknown as AgentLike & { whenIdle?: () => Promise<void> }
 }

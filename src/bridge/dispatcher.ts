@@ -2,10 +2,20 @@
  * Turning one parsed WeChat message into agent input.
  *
  * The message is a real `UserMessage`, so it lands in the durable session log
- * and is visible to the model like any other input, and it is delivered with
- * `followup` — the only one of the three send methods that starts a turn and
- * can therefore produce a reply. `steer` would interrupt whatever is already
- * running and `inject` never starts a turn at all.
+ * and is visible to the model like any other input. An idle agent gets it as a
+ * `followup` (a new turn, as before); an agent already running a turn gets it
+ * as `steer`, so the supplement is read at the running turn's next step
+ * boundary and the model can fold it into its answer. `inject` is not used: it
+ * never wakes the driver, so an idle agent would never read the message.
+ *
+ * The status read and the send are synchronous, so nothing interleaves in
+ * between. The choice is also lossless if the state moves under it: DSH's
+ * `steer` starts a turn when the driver is idle, and `followup` while a driver
+ * is running queues a next-turn item that the driver claims after the current
+ * turn. One corner remains: DSH reports `running` until a microtask after its
+ * last inbox check, so a steer that lands in that gap is parked in next-step
+ * without a wake. {@link sendToAgent} puts such a message back in the inbox as
+ * a follow-up once the agent has gone idle.
  *
  * The source is `{ kind: 'user' }`, which is the plan's decision (Q37) and not
  * an oversight: a WeChat message then inherits the authority and the local
@@ -75,8 +85,22 @@ const UNREADABLE_QUOTE = '（引用的消息内容未能读取）'
 
 /** The subset of `Agent` this module sends through. */
 export interface AgentLike {
+  /** DSH's lifecycle state: whether a turn is running right now. */
+  readonly status: 'idle' | 'running'
+  /**
+   * The slice of DSH's inbox needed to spot a steer parked by the
+   * running→idle transition (optional so tests can supply a small fake).
+   */
+  readonly inbox?: {
+    /** Messages awaiting the next step boundary. */
+    readonly nextStep: readonly UserMessage[]
+    /** Remove one pending message by identity; true when it was still pending. */
+    remove(messageId: UserMessage['id']): boolean
+  }
   /** Queue a message as the next turn and wake the loop. */
   followup(message: UserMessage): void
+  /** Put a message on the running turn's next step; starts a turn when idle. */
+  steer(message: UserMessage): void
 }
 
 /** Options for one delivery. */
@@ -167,7 +191,37 @@ export function buildBatchedUserMessage(inputs: readonly InboundInput[]): UserMe
 }
 
 /**
- * Deliver one inbound message as the agent's next turn.
+ * Send one composed message to the agent.
+ *
+ * A running turn takes it as steering for its next step; an idle agent takes
+ * it as a follow-up turn. Both calls are synchronous with the status read, so
+ * the branch cannot go stale between them. If the state did move anyway, DSH's
+ * `steer` starts a turn when the driver is idle, and its `followup` while a
+ * driver is running queues another turn for that driver. The one lossy corner
+ * is DSH reporting `running` while its driver is already past the last inbox
+ * check and about to flip to `idle`: that `steer` is queued in next-step but
+ * nothing wakes the driver. The queued microtask below re-sends such a message
+ * as a follow-up once the agent really is idle.
+ * @param agent - the live agent for the message's session.
+ * @param message - the composed message to deliver.
+ */
+function sendToAgent(agent: AgentLike, message: UserMessage): void {
+  if (agent.status !== 'running') {
+    agent.followup(message)
+    return
+  }
+  agent.steer(message)
+  queueMicrotask(() => {
+    if (agent.status !== 'idle') return
+    const inbox = agent.inbox
+    if (inbox === undefined || !inbox.nextStep.some(pending => pending.id === message.id)) return
+    inbox.remove(message.id)
+    agent.followup(message)
+  })
+}
+
+/**
+ * Deliver one inbound message: steering a running turn, else the next turn.
  * @param agent - the live agent for the message's session.
  * @param input - the parsed inbound message.
  * @param options - the liveness check, when the caller can supply one.
@@ -178,11 +232,11 @@ export function deliverInbound(agent: AgentLike, input: InboundInput, options: D
   if (options.isLive !== undefined && !options.isLive()) {
     throw new Error(`channel-wechat: dropped message ${String(input.messageId)}; the agent for ${input.peerId} is no longer live`)
   }
-  agent.followup(buildUserMessage(input))
+  sendToAgent(agent, buildUserMessage(input))
 }
 
 /**
- * Deliver a debounced batch as the agent's next turn.
+ * Deliver a debounced batch: steering a running turn, else the next turn.
  * @param agent - the live agent for the messages' session.
  * @param inputs - the batch's parsed messages, in arrival order.
  * @param options - the liveness check, when the caller can supply one.
@@ -195,5 +249,5 @@ export function deliverInboundBatch(agent: AgentLike, inputs: readonly InboundIn
     const ids = inputs.map(input => String(input.messageId)).join(', ')
     throw new Error(`channel-wechat: dropped messages ${ids}; the agent for ${inputs[0]?.peerId ?? ''} is no longer live`)
   }
-  agent.followup(buildBatchedUserMessage(inputs))
+  sendToAgent(agent, buildBatchedUserMessage(inputs))
 }

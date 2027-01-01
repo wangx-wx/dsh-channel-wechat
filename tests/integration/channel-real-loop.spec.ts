@@ -20,6 +20,7 @@ import { SessionId } from '@deepseek-ai/dsh-session'
 import { afterEach, describe, expect, it } from 'vitest'
 import { Channel } from '../../src/channel/channel.ts'
 import { createNativeCommandExecutor, createNativeCommandLister } from '../../src/bridge/native-commands.ts'
+import { deliverInbound, type AgentLike } from '../../src/bridge/dispatcher.ts'
 import { openAccess } from '../support/access.ts'
 
 /** A model that answers every call with one fixed line of text. */
@@ -147,6 +148,82 @@ describe('a real agent answers a WeChat message', () => {
     const events = session?.session.snapshotEvents() ?? []
     const userMessage = events.find(event => event.type === 'user/message')
     expect(JSON.stringify(userMessage)).toContain('remember me')
+  })
+})
+
+describe('a steer whose status read went stale', () => {
+  it('starts a turn on a real idle agent instead of stranding the message', async () => {
+    // The dispatcher reads `status` just before sending. If the running turn
+    // ends in that gap, the chosen `steer` has to wake the now-idle driver.
+    // DSH's loop does: `steer` sends to next-step with wakeup, and an idle
+    // driver starts a turn whose first claim drains next-step before next-turn.
+    // This pins that guarantee against the real agent loop, not a fake.
+    const { ctx, channel } = await boot('hello from the model', [inbound('hi')])
+    await channel.run()
+    await channel.settled()
+
+    const agent = ctx.agents.get(SessionId('channel-wechat-user-7'))
+    expect(agent).toBeDefined()
+    if (agent === undefined) return
+    // One turn already finished, so the driver is idle and this is the stale
+    // read that a turn ending inside the check/send gap would give.
+    expect(agent.status).toBe('idle')
+    const stale: AgentLike = {
+      get status() { return 'running' as const },
+      followup: message => agent.followup(message),
+      steer: message => agent.steer(message),
+    }
+
+    deliverInbound(stale, {
+      peerId: 'user-7', text: 'late supplement', contextToken: 'ctx-2', messageId: 2,
+    })
+    await agent.whenIdle()
+
+    // DSH's steer on an idle driver opened a new turn rather than parking the
+    // message: the supplement is in the log and the model answered again.
+    const events = agent.session.snapshotEvents()
+    expect(events.some(event => event.type === 'user/message'
+      && JSON.stringify(event.data).includes('late supplement'))).toBe(true)
+    expect(events.filter(event => event.type === 'assistant/message').length).toBeGreaterThanOrEqual(2)
+  })
+
+  it('recovers a steer sent while the driver was already winding down', async () => {
+    // DSH flips its status to idle one microtask after the last inbox check.
+    // A message delivered in between still reads `running`, so it is steered;
+    // the exiting driver never wakes for that next-step item and it is parked
+    // on the idle agent. The dispatcher's follow-up microtask must spot it
+    // there and re-deliver it as a follow-up.
+    const { ctx, channel } = await boot('hello from the model', [inbound('hi')])
+    await channel.run()
+    await channel.settled()
+
+    const agent = ctx.agents.get(SessionId('channel-wechat-user-7'))
+    expect(agent).toBeDefined()
+    if (agent === undefined) return
+
+    // A listener on `turn/end` runs synchronously before the driver's await
+    // resumes to set the phase idle. Its queued microtask therefore reads the
+    // exact wind-down state (status still `running`, no pending item).
+    let scheduled = false
+    ctx.on('session/event', (_session, event) => {
+      if (scheduled || event.type !== 'turn/end') return
+      scheduled = true
+      queueMicrotask(() => {
+        deliverInbound(agent, {
+          peerId: 'user-7', text: 'late supplement', contextToken: undefined, messageId: 2,
+        })
+      })
+    })
+
+    deliverInbound(agent, {
+      peerId: 'user-7', text: 'another question', contextToken: undefined, messageId: 1,
+    })
+    await agent.whenIdle()
+
+    const events = agent.session.snapshotEvents()
+    expect(events.some(event => event.type === 'user/message'
+      && JSON.stringify(event.data).includes('late supplement'))).toBe(true)
+    expect(events.filter(event => event.type === 'assistant/message').length).toBeGreaterThanOrEqual(2)
   })
 })
 

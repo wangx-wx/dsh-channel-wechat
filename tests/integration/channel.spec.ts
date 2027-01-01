@@ -2185,6 +2185,149 @@ describe('inbound debounce through the real apply', () => {
   }, 30_000)
 })
 
+describe('steering a running turn through the real apply', () => {
+  it('delivers one message to a running agent through steer, not followup', async () => {
+    const previous = process.env['DSH_HOME']
+    const home = tempHome('dsh-wechat-steer-')
+    process.env['DSH_HOME'] = home
+
+    const followed: string[] = []
+    const steered: string[] = []
+    const live = new Map<string, unknown>()
+    let polls = 0
+    vi.stubGlobal('fetch', vi.fn(async (url: string | URL | Request) => {
+      const href = String(url)
+      if (href.includes('getupdates')) {
+        polls += 1
+        return new Response(JSON.stringify({
+          ret: 0,
+          msgs: polls === 1
+            ? [{
+              message_id: 1, from_user_id: PEER, message_type: 1, context_token: 'ctx-1',
+              item_list: [{ type: 1, text_item: { text: '补充一句' } }],
+            }]
+            : [],
+          get_updates_buf: `c${polls}`,
+        }), { status: 200 })
+      }
+      return new Response(JSON.stringify({ ret: 0 }), { status: 200 })
+    }) as unknown as typeof fetch)
+
+    const ctx = new Context()
+    provideCmdline(ctx, { args: [], exit: () => {}, ready: { commit() {}, await: async () => {} } } as never)
+    await ctx.plugin(CredentialsLocal as never, {} as never)
+    await ctx.plugin(CommandRuntime)
+    ctx.provide('agentDefaultModel', {
+      currentSelection: () => ({ provider: 'deepseek-official', model: 'deepseek-v4.1-flash' }),
+    })
+    ctx.provide('agents', {
+      async create({ sessionId }: { sessionId: string }) {
+        const agent = {
+          id: sessionId,
+          status: 'running',
+          followup: (message: { content: readonly { text?: string }[] }) => {
+            followed.push(message.content.map(block => block.text ?? '').join(''))
+          },
+          steer: (message: { content: readonly { text?: string }[] }) => {
+            steered.push(message.content.map(block => block.text ?? '').join(''))
+          },
+          whenIdle: async () => {},
+        }
+        live.set(sessionId, agent)
+        return { agent, dispose: async () => void live.delete(sessionId) }
+      },
+      async resume() { throw new Error('no persisted session') },
+      get: (id: string) => live.get(id),
+    })
+    await saveAccount(ctx, { botToken: 'tok-1', accountId: 'bot-9', userId: PEER })
+    await mountChannel(ctx, ['cmdlineArgs', 'credentials', 'agents', 'commands', 'agentDefaultModel'], { cwd: '/work' })
+
+    try {
+      await until(async () => steered.length > 0, 5_000)
+      // A wrongly chosen followup would land by now.
+      await new Promise(resolve => setTimeout(resolve, 120))
+      expect(followed).toEqual([])
+      expect(steered).toEqual(['补充一句'])
+    } finally {
+      await ctx.fiber.dispose()
+      if (previous === undefined) delete process.env['DSH_HOME']
+      else process.env['DSH_HOME'] = previous
+    }
+  }, 30_000)
+
+  it('steers a debounced batch once, with every item in arrival order', async () => {
+    const previous = process.env['DSH_HOME']
+    const home = tempHome('dsh-wechat-steer-batch-')
+    process.env['DSH_HOME'] = home
+
+    const followed: string[] = []
+    const steered: string[] = []
+    const live = new Map<string, unknown>()
+    let polls = 0
+    vi.stubGlobal('fetch', vi.fn(async (url: string | URL | Request) => {
+      const href = String(url)
+      if (href.includes('getupdates')) {
+        polls += 1
+        return new Response(JSON.stringify({
+          ret: 0,
+          msgs: polls === 1
+            ? [
+              { message_id: 1, from_user_id: PEER, message_type: 1, context_token: 'ctx-1', item_list: [{ type: 1, text_item: { text: '第一条' } }] },
+              { message_id: 2, from_user_id: PEER, message_type: 1, context_token: 'ctx-2', item_list: [{ type: 1, text_item: { text: '第二条' } }] },
+            ]
+            : [],
+          get_updates_buf: `c${polls}`,
+        }), { status: 200 })
+      }
+      return new Response(JSON.stringify({ ret: 0 }), { status: 200 })
+    }) as unknown as typeof fetch)
+
+    const ctx = new Context()
+    provideCmdline(ctx, { args: [], exit: () => {}, ready: { commit() {}, await: async () => {} } } as never)
+    await ctx.plugin(CredentialsLocal as never, {} as never)
+    await ctx.plugin(CommandRuntime)
+    ctx.provide('agentDefaultModel', {
+      currentSelection: () => ({ provider: 'deepseek-official', model: 'deepseek-v4.1-flash' }),
+    })
+    ctx.provide('agents', {
+      async create({ sessionId }: { sessionId: string }) {
+        const agent = {
+          id: sessionId,
+          status: 'running',
+          followup: (message: { content: readonly { text?: string }[] }) => {
+            followed.push(message.content.map(block => block.text ?? '').join(''))
+          },
+          steer: (message: { content: readonly { text?: string }[] }) => {
+            steered.push(message.content.map(block => block.text ?? '').join(''))
+          },
+          whenIdle: async () => {},
+        }
+        live.set(sessionId, agent)
+        return { agent, dispose: async () => void live.delete(sessionId) }
+      },
+      async resume() { throw new Error('no persisted session') },
+      get: (id: string) => live.get(id),
+    })
+    await saveAccount(ctx, { botToken: 'tok-1', accountId: 'bot-9', userId: PEER })
+    await mountChannel(
+      ctx,
+      ['cmdlineArgs', 'credentials', 'agents', 'commands', 'agentDefaultModel'],
+      { cwd: '/work', inboundDebounceMs: 40, inboundDebounceMaxWaitMs: 500 },
+    )
+
+    try {
+      await until(async () => steered.length > 0, 5_000)
+      await new Promise(resolve => setTimeout(resolve, 120))
+      expect(followed).toEqual([])
+      expect(steered).toEqual(['（同一用户连发 2 条消息）\n1. 第一条\n2. 第二条'])
+    } finally {
+      await ctx.fiber.dispose()
+      if (previous === undefined) delete process.env['DSH_HOME']
+      else process.env['DSH_HOME'] = previous
+    }
+  }, 30_000)
+})
+
 describe('the outbox tool through the real apply', () => {
   it('registers wechat_say with the tools service when one exists', async () => {
     const previous = process.env['DSH_HOME']
