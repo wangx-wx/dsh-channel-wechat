@@ -114,3 +114,21 @@ describe('the fields the GUI form is built from', () => {
     expect(field('permission')?.meta.default).toBe('workspace-write')
   })
 })
+
+describe('the inbound debounce fields', () => {
+  it('defaults the merge window to a few seconds and caps the total wait', () => {
+    expect(field('inboundDebounceMs')?.meta.volatile).toBe(true)
+    expect(field('inboundDebounceMaxWaitMs')?.meta.volatile).toBe(true)
+    expect(field('inboundDebounceMs')?.meta.default).toBe(3_000)
+    expect(field('inboundDebounceMaxWaitMs')?.meta.default).toBe(10_000)
+  })
+
+  it('allows zero to disable debouncing and refuses a negative window', () => {
+    const resolve = (value: unknown): { inboundDebounceMs: { get: () => number } } =>
+      (Config as unknown as (v: unknown) => never)({ cwd: '/work', ...(value as object) })
+
+    expect(resolve({ inboundDebounceMs: 0 }).inboundDebounceMs.get()).toBe(0)
+    expect(() => resolve({ inboundDebounceMs: -1 })).toThrow(/inboundDebounceMs/u)
+    expect(() => resolve({ inboundDebounceMaxWaitMs: -1 })).toThrow(/inboundDebounceMaxWaitMs/u)
+  })
+})

@@ -112,6 +112,10 @@ function build(options: {
   typing?: { start: (peerId: string) => Promise<void>; stop: (peerId: string) => Promise<void> }
   /** Longest text one message may carry; a longer reply is split. */
   maxMessageChars?: number
+  /** Debounce window for consecutive ordinary messages; absent keeps immediate delivery. */
+  inboundDebounceMs?: number
+  /** Cap on the sliding debounce window. */
+  inboundDebounceMaxWaitMs?: number
   /** Whether a `/name` line names a skill, so it is delivered rather than answered. */
   claimsSkill?: (name: string, agent: unknown, cwd: string | undefined) => Promise<boolean>
   /**
@@ -165,6 +169,8 @@ function build(options: {
     sessionExists: async sessionId => options.registry.exists(sessionId),
     ...(options.models === undefined ? {} : { models: options.models }),
     ...(options.maxMessageChars === undefined ? {} : { maxMessageChars: options.maxMessageChars }),
+    ...(options.inboundDebounceMs === undefined ? {} : { inboundDebounceMs: options.inboundDebounceMs }),
+    ...(options.inboundDebounceMaxWaitMs === undefined ? {} : { inboundDebounceMaxWaitMs: options.inboundDebounceMaxWaitMs }),
     ...(options.claimsSkill === undefined ? {} : { claimsSkill: options.claimsSkill }),
   })
   channels.push(channel)
@@ -1480,5 +1486,206 @@ describe('sending a long answer', () => {
     await channel.settled()
 
     expect(sent.map(entry => entry.text)).toEqual(['short answer'])
+  })
+})
+
+/** A wire message from one peer, for the debounce and outbox suites. */
+function wire(text: string, messageId = 1, token = 'ctx-1', from = 'user-7') {
+  return {
+    message_id: messageId,
+    from_user_id: from,
+    message_type: 1,
+    context_token: token,
+    item_list: [{ type: 1, text_item: { text } }],
+  }
+}
+
+describe('debouncing a peer’s consecutive messages', () => {
+  it('merges quick messages from one peer into one followup, with the last token', async () => {
+    const f = fakeRegistry()
+    const { channel, sent } = build({
+      registry: f,
+      messages: [wire('帮我看看', 1, 'ctx-1'), wire('这个报错', 2, 'ctx-2'), wire('谢谢', 3, 'ctx-3')],
+      inboundDebounceMs: 30,
+      inboundDebounceMaxWaitMs: 500,
+    })
+
+    await channel.run()
+    // The window is still open: the poll loop finished, nothing was delivered.
+    expect(f.followed).toEqual([])
+    await until(() => f.followed.length > 0)
+    await channel.settled()
+
+    expect(f.followed).toHaveLength(1)
+    expect(f.followed[0]?.text).toBe('（同一用户连发 3 条消息）\n1. 帮我看看\n2. 这个报错\n3. 谢谢')
+
+    channel.onSessionEvent('channel-wechat-user-7', {
+      type: 'assistant/message',
+      data: { message: { content: [{ type: 'text', text: '好' }] } },
+    })
+    await channel.settled()
+    // The reply echoes the newest context token in the batch.
+    expect(sent[0]?.token).toBe('ctx-3')
+  })
+
+  it('keeps different peers’ windows independent', async () => {
+    const f = fakeRegistry()
+    const { channel } = build({
+      registry: f,
+      messages: [wire('给 user-7', 1, 'ctx-1', 'user-7'), wire('给 user-8', 2, 'ctx-2', 'user-8')],
+      inboundDebounceMs: 30,
+      inboundDebounceMaxWaitMs: 500,
+    })
+
+    await channel.run()
+    await until(() => f.followed.length === 2)
+    await channel.settled()
+
+    expect(f.followed.map(entry => entry.text).sort()).toEqual(['给 user-7', '给 user-8'])
+  })
+
+  it('runs a command immediately and flushes what the debounce held before it', async () => {
+    const f = fakeRegistry()
+    const { channel, sent } = build({
+      registry: f,
+      messages: [wire('先等等', 1), wire('/unknowncommand', 2, 'ctx-2')],
+      inboundDebounceMs: 1_000,
+      inboundDebounceMaxWaitMs: 10_000,
+    })
+
+    await channel.run()
+    // A command is not held in the window: its reply lands well before 1s.
+    await until(() => sent.length > 0, 500)
+    expect(sent.some(entry => entry.text.includes('unknowncommand'))).toBe(true)
+    await until(() => f.followed.length === 1, 500)
+    expect(f.followed[0]?.text).toBe('先等等')
+  })
+
+  it('does not merge a skill invocation into the surrounding batch', async () => {
+    const f = fakeRegistry()
+    const { channel } = build({
+      registry: f,
+      messages: [wire('普通一句', 1), wire('/my-skill', 2, 'ctx-2')],
+      inboundDebounceMs: 30,
+      inboundDebounceMaxWaitMs: 500,
+      claimsSkill: async name => name === 'my-skill',
+      executeNativeCommand: async () => undefined,
+    })
+
+    await channel.run()
+    await until(() => f.followed.length === 2)
+    await channel.settled()
+
+    expect(f.followed.map(entry => entry.text)).toEqual(['普通一句', '/my-skill'])
+  })
+
+  it('flushes the pending batch on stop instead of losing it after the cursor advanced', async () => {
+    const f = fakeRegistry()
+    const { channel } = build({
+      registry: f,
+      messages: [wire('还没到点')],
+      inboundDebounceMs: 5_000,
+      inboundDebounceMaxWaitMs: 10_000,
+    })
+
+    await channel.run()
+    expect(f.followed).toEqual([])
+    await channel.stop()
+    expect(f.followed).toHaveLength(1)
+    expect(f.followed[0]?.text).toBe('还没到点')
+  })
+})
+
+describe('the mid-turn outbox', () => {
+  const session = 'channel-wechat-user-7'
+
+  it('sends a successful wechat_say bubble, then the final assistant answer in order', async () => {
+    const f = fakeRegistry()
+    const { channel, sent } = build({ registry: f, messages: [wire('hi')] })
+    await channel.run()
+    await channel.settled()
+
+    channel.onSessionEvent(session, {
+      type: 'tool/call',
+      data: { turn: 1, step: 1, callId: 'c1', name: 'wechat_say', arguments: JSON.stringify({ text: '先查一下' }) },
+    })
+    channel.onSessionEvent(session, {
+      type: 'tool/result',
+      data: { turn: 1, step: 1, message: { role: 'tool', toolCallId: 'c1', isError: false, content: [] } },
+    })
+    channel.onSessionEvent(session, {
+      type: 'assistant/message',
+      data: { message: { content: [{ type: 'text', text: '查完了' }] } },
+    })
+    await channel.settled()
+
+    expect(sent.map(entry => entry.text)).toEqual(['先查一下', '查完了'])
+    expect(sent.every(entry => entry.peerId === 'user-7')).toBe(true)
+  })
+
+  it('says nothing when the outbox tool call failed or was denied', async () => {
+    const f = fakeRegistry()
+    const { channel, sent } = build({ registry: f, messages: [wire('hi')] })
+    await channel.run()
+    await channel.settled()
+
+    channel.onSessionEvent(session, {
+      type: 'tool/call',
+      data: { turn: 1, step: 1, callId: 'c1', name: 'wechat_say', arguments: JSON.stringify({ text: '不该发出去' }) },
+    })
+    channel.onSessionEvent(session, {
+      type: 'tool/result',
+      data: { turn: 1, step: 1, message: { role: 'tool', toolCallId: 'c1', isError: true, content: [] } },
+    })
+    await channel.settled()
+
+    expect(sent).toEqual([])
+  })
+
+  it('sends a successful PTC outbox dispatch and ignores an errored one', async () => {
+    const f = fakeRegistry()
+    const { channel, sent } = build({ registry: f, messages: [wire('hi')] })
+    await channel.run()
+    await channel.settled()
+
+    channel.onSessionEvent(session, {
+      type: 'tool/ptc-dispatch',
+      data: {
+        rootCallId: 'r', parentCallId: 'r', subCallId: 's1',
+        name: 'wechat_say', arguments: { text: 'run_code 里说一句' }, isError: false, content: [],
+      },
+    })
+    channel.onSessionEvent(session, {
+      type: 'tool/ptc-dispatch',
+      data: {
+        rootCallId: 'r', parentCallId: 'r', subCallId: 's2',
+        name: 'wechat_say', arguments: { text: '失败的' }, isError: true, content: [],
+      },
+    })
+    await channel.settled()
+
+    expect(sent.map(entry => entry.text)).toEqual(['run_code 里说一句'])
+  })
+
+  it('still does not send ordinary narration beside a tool call', async () => {
+    const f = fakeRegistry()
+    const { channel, sent } = build({ registry: f, messages: [wire('hi')] })
+    await channel.run()
+    await channel.settled()
+
+    channel.onSessionEvent(session, {
+      type: 'assistant/message',
+      data: {
+        message: {
+          content: [
+            { type: 'text', text: '现在处理一下：' },
+            { type: 'tool-call', id: 'c1', name: 'bash', arguments: '{}' },
+          ],
+        },
+      },
+    })
+    await channel.settled()
+
+    expect(sent).toEqual([])
   })
 })

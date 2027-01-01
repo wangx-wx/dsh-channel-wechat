@@ -12,7 +12,7 @@
  */
 
 import { describe, expect, it } from 'vitest'
-import { buildUserMessage, deliverInbound } from '../../src/bridge/dispatcher.ts'
+import { buildBatchedUserMessage, buildUserMessage, deliverInbound, deliverInboundBatch } from '../../src/bridge/dispatcher.ts'
 
 describe('delivering a message that quoted another', () => {
   it('puts the quoted text in the message, before the reply', () => {
@@ -241,5 +241,58 @@ describe('text the agent can actually use', () => {
 
     expect(message.content.length).toBeGreaterThan(0)
     expect((message.content[0] as { text: string }).text).not.toBe('')
+  })
+})
+
+describe('a debounced batch of messages', () => {
+  const one = { peerId: 'user-7', text: '帮我看看', contextToken: 'ctx-1', messageId: 1 }
+  const two = { peerId: 'user-7', text: '这个报错', contextToken: 'ctx-2', messageId: 2, quote: '报错原文' }
+
+  it('leaves a one-message batch exactly as the single-message builder left it', () => {
+    expect(buildBatchedUserMessage([one]).content).toEqual(buildUserMessage(one).content)
+  })
+
+  it('numbers the messages in arrival order under one banner', () => {
+    const message = buildBatchedUserMessage([two, one])
+
+    expect(message.content).toEqual([{
+      type: 'text',
+      text: '（同一用户连发 2 条消息）\n1. [引用] 报错原文\n   这个报错\n2. 帮我看看',
+    }])
+  })
+
+  it('keeps each message’s quote and notes attached to its own entry', () => {
+    const message = buildBatchedUserMessage([
+      { ...one, notes: ['[图片无法读取]'] },
+      { ...two, notes: ['[语音无法读取]'] },
+    ])
+
+    expect(message.content).toEqual([{
+      type: 'text',
+      text: '（同一用户连发 2 条消息）\n1. 帮我看看\n   [图片无法读取]\n2. [引用] 报错原文\n   这个报错\n   [语音无法读取]',
+    }])
+  })
+
+  it('appends media parts after the merged text, in arrival order', () => {
+    const first = { type: 'image', ref: 'a' }
+    const second = { type: 'image', ref: 'b' }
+    const message = buildBatchedUserMessage([
+      { ...one, parts: [first as never] },
+      { ...two, parts: [second as never] },
+    ])
+
+    expect(message.content.slice(1)).toEqual([first, second])
+  })
+
+  it('delivers the batch through one followup and refuses when the agent is dead', () => {
+    const sent: unknown[] = []
+    const agent = { followup: (message: unknown) => void sent.push(message) }
+
+    deliverInboundBatch(agent as never, [one, two], { isLive: () => true })
+    expect(sent).toHaveLength(1)
+    expect((sent[0] as { content: unknown }).content).toEqual(buildBatchedUserMessage([one, two]).content)
+
+    expect(() => deliverInboundBatch(agent as never, [one, two], { isLive: () => false }))
+      .toThrow(/no longer live/u)
   })
 })

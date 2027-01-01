@@ -2115,3 +2115,107 @@ describe('the admission gate over a real boot', () => {
     else process.env['DSH_HOME'] = previous
   }, 30_000)
 })
+
+describe('inbound debounce through the real apply', () => {
+  it('delivers two quick messages from one poll as one merged followup', async () => {
+    const previous = process.env['DSH_HOME']
+    const home = tempHome('dsh-wechat-debounce-')
+    process.env['DSH_HOME'] = home
+
+    const followed: string[] = []
+    const live = new Map<string, unknown>()
+    let polls = 0
+    vi.stubGlobal('fetch', vi.fn(async (url: string | URL | Request) => {
+      const href = String(url)
+      if (href.includes('getupdates')) {
+        polls += 1
+        return new Response(JSON.stringify({
+          ret: 0,
+          msgs: polls === 1
+            ? [
+              { message_id: 1, from_user_id: PEER, message_type: 1, context_token: 'ctx-1', item_list: [{ type: 1, text_item: { text: '第一条' } }] },
+              { message_id: 2, from_user_id: PEER, message_type: 1, context_token: 'ctx-2', item_list: [{ type: 1, text_item: { text: '第二条' } }] },
+            ]
+            : [],
+          get_updates_buf: `c${polls}`,
+        }), { status: 200 })
+      }
+      return new Response(JSON.stringify({ ret: 0 }), { status: 200 })
+    }) as unknown as typeof fetch)
+
+    const ctx = new Context()
+    provideCmdline(ctx, { args: [], exit: () => {}, ready: { commit() {}, await: async () => {} } } as never)
+    await ctx.plugin(CredentialsLocal as never, {} as never)
+    await ctx.plugin(CommandRuntime)
+    ctx.provide('agentDefaultModel', {
+      currentSelection: () => ({ provider: 'deepseek-official', model: 'deepseek-v4.1-flash' }),
+    })
+    ctx.provide('agents', {
+      async create({ sessionId }: { sessionId: string }) {
+        const agent = {
+          id: sessionId,
+          followup: (message: { content: readonly { text?: string }[] }) => {
+            followed.push(message.content.map(block => block.text ?? '').join(''))
+          },
+          whenIdle: async () => {},
+        }
+        live.set(sessionId, agent)
+        return { agent, dispose: async () => void live.delete(sessionId) }
+      },
+      async resume() { throw new Error('no persisted session') },
+      get: (id: string) => live.get(id),
+    })
+    await saveAccount(ctx, { botToken: 'tok-1', accountId: 'bot-9', userId: PEER })
+    await mountChannel(
+      ctx,
+      ['cmdlineArgs', 'credentials', 'agents', 'commands', 'agentDefaultModel'],
+      { cwd: '/work', inboundDebounceMs: 40, inboundDebounceMaxWaitMs: 500 },
+    )
+
+    try {
+      await until(async () => followed.length > 0, 5_000)
+      // A wrongly unbuffered second delivery would show up by now.
+      await new Promise(resolve => setTimeout(resolve, 120))
+      expect(followed).toEqual(['（同一用户连发 2 条消息）\n1. 第一条\n2. 第二条'])
+    } finally {
+      await ctx.fiber.dispose()
+      if (previous === undefined) delete process.env['DSH_HOME']
+      else process.env['DSH_HOME'] = previous
+    }
+  }, 30_000)
+})
+
+describe('the outbox tool through the real apply', () => {
+  it('registers wechat_say with the tools service when one exists', async () => {
+    const previous = process.env['DSH_HOME']
+    const home = tempHome('dsh-wechat-outbox-')
+    process.env['DSH_HOME'] = home
+    vi.stubGlobal('fetch', vi.fn(async () =>
+      new Response(JSON.stringify({ ret: 0, msgs: [], get_updates_buf: 'c1' }), { status: 200 })) as unknown as typeof fetch)
+
+    const registered: { name?: string }[] = []
+    const ctx = new Context()
+    provideCmdline(ctx, { args: [], exit: () => {}, ready: { commit() {}, await: async () => {} } } as never)
+    await ctx.plugin(CredentialsLocal as never, {} as never)
+    await ctx.plugin(CommandRuntime)
+    ctx.provide('agentDefaultModel', {
+      currentSelection: () => ({ provider: 'deepseek-official', model: 'deepseek-v4.1-flash' }),
+    })
+    ctx.provide('tools', {
+      register: (definition: { name?: string }) => {
+        registered.push(definition)
+        return () => {}
+      },
+    })
+    await mountChannel(ctx, ['cmdlineArgs', 'credentials', 'agentDefaultModel'], { cwd: '/work' })
+
+    try {
+      await until(async () => registered.length > 0, 1_000)
+      expect(registered.map(definition => definition.name)).toEqual(['wechat_say'])
+    } finally {
+      await ctx.fiber.dispose()
+      if (previous === undefined) delete process.env['DSH_HOME']
+      else process.env['DSH_HOME'] = previous
+    }
+  }, 30_000)
+})

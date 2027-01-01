@@ -86,11 +86,15 @@ export interface DeliverOptions {
 }
 
 /**
- * Build the user message for one inbound input.
+ * Compose the text one inbound input contributes.
+ *
+ * Shared by the single-message and batched builders so the quote and notes
+ * rules cannot drift apart: a batch changes the envelope, never what one
+ * message meant.
  * @param input - the parsed inbound message.
- * @returns a frozen user message with a fresh identity.
+ * @returns the text block's content.
  */
-export function buildUserMessage(input: InboundInput): UserMessage {
+function composeText(input: InboundInput): string {
   // Notes are appended to the user's own words, so one text block still carries
   // everything they said plus whatever could not be attached.
   const notes = input.notes ?? []
@@ -104,12 +108,59 @@ export function buildUserMessage(input: InboundInput): UserMessage {
   // The quoted words come first, on their own line, so the model reads the thing
   // being referred to before the reply that refers to it.
   const text = quote === undefined ? body : `${QUOTE_PREFIX}${quote}\n${body}`
+  return text === '' ? '(空消息)' : text
+}
+
+/**
+ * Build the user message for one inbound input.
+ * @param input - the parsed inbound message.
+ * @returns a frozen user message with a fresh identity.
+ */
+export function buildUserMessage(input: InboundInput): UserMessage {
   return createUserMessage({
     // An empty text block is rejected by message construction, so a body that
     // parsed to nothing still has to carry something rather than crash.
     content: [
-      { type: 'text', text: text === '' ? '(空消息)' : text },
+      { type: 'text', text: composeText(input) },
       ...(input.parts ?? []),
+    ],
+    source: { kind: 'user' },
+  })
+}
+
+/** The banner that tells the model the numbered entries were separate messages. */
+const BATCH_HEADER = (count: number): string => `（同一用户连发 ${count} 条消息）`
+
+/**
+ * Build one user message for a debounced batch of inbound messages.
+ *
+ * A single item is passed through {@link buildUserMessage} unchanged - the
+ * debounce feature must not alter an ordinary one-message conversation. Two or
+ * more are numbered in arrival order under a one-line banner, so the model sees
+ * the messages were separate but consecutive; each keeps its own quote prefix
+ * and its own notes, and all media parts follow in arrival order.
+ *
+ * @param inputs - the batch's messages, in arrival order.
+ * @returns a frozen user message with a fresh identity.
+ */
+export function buildBatchedUserMessage(inputs: readonly InboundInput[]): UserMessage {
+  if (inputs.length === 0) throw new Error('channel-wechat: cannot build a message from an empty batch')
+  if (inputs.length === 1) return buildUserMessage(inputs[0] as InboundInput)
+
+  const numbered = inputs.map((input, index) => {
+    const lines = composeText(input).split('\n')
+    return lines
+      .map((line, lineIndex) => lineIndex === 0
+        ? `${String(index + 1)}. ${line}`
+        : `   ${line}`)
+      .join('\n')
+  })
+  const text = [BATCH_HEADER(inputs.length), ...numbered].join('\n')
+  const parts = inputs.flatMap(input => input.parts ?? [])
+  return createUserMessage({
+    content: [
+      { type: 'text', text },
+      ...parts,
     ],
     source: { kind: 'user' },
   })
@@ -128,4 +179,21 @@ export function deliverInbound(agent: AgentLike, input: InboundInput, options: D
     throw new Error(`channel-wechat: dropped message ${String(input.messageId)}; the agent for ${input.peerId} is no longer live`)
   }
   agent.followup(buildUserMessage(input))
+}
+
+/**
+ * Deliver a debounced batch as the agent's next turn.
+ * @param agent - the live agent for the messages' session.
+ * @param inputs - the batch's parsed messages, in arrival order.
+ * @param options - the liveness check, when the caller can supply one.
+ * @throws when the liveness check reports the agent is gone, because the
+ *   messages would otherwise be accepted and silently dropped.
+ */
+export function deliverInboundBatch(agent: AgentLike, inputs: readonly InboundInput[], options: DeliverOptions = {}): void {
+  if (inputs.length === 0) return
+  if (options.isLive !== undefined && !options.isLive()) {
+    const ids = inputs.map(input => String(input.messageId)).join(', ')
+    throw new Error(`channel-wechat: dropped messages ${ids}; the agent for ${inputs[0]?.peerId ?? ''} is no longer live`)
+  }
+  agent.followup(buildBatchedUserMessage(inputs))
 }

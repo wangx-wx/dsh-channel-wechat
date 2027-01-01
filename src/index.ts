@@ -32,6 +32,8 @@ import { createLogFileSink, logDirPath } from './channel/log-file.ts'
 import { createPanel } from './channel/panel.ts'
 import { canPoll, startChannelFromStore } from './channel/runtime.ts'
 import { createAccessPolicy } from './channel/access.ts'
+import { DEFAULT_INBOUND_DEBOUNCE_MAX_WAIT_MS, DEFAULT_INBOUND_DEBOUNCE_MS } from './channel/inbound-buffer.ts'
+import { registerOutboxTool } from './bridge/outbox-tool.ts'
 import { createTypingIndicator } from './channel/typing-indicator.ts'
 import { TypingTicketCache } from './wechat/typing.ts'
 import { resolveModelSelection, resolvePermission, type PermissionPreset } from './channel/session-policy.ts'
@@ -160,6 +162,22 @@ export interface Config {
    */
   maxThrottleAttempts: Volatile<number>
   /**
+   * How long a peer must be quiet before its consecutive messages become one
+   * prompt, in milliseconds.
+   *
+   * WeChat users type in fragments. Absent/zero disables buffering; the
+   * production default is a few seconds so a typical burst arrives as one turn
+   * instead of several. Commands and card replies always bypass the buffer.
+   */
+  inboundDebounceMs: Volatile<number>
+  /**
+   * Longest a buffered message may wait after the first one, in milliseconds.
+   *
+   * Caps the sliding window so continuous typing cannot keep postponing the
+   * turn forever.
+   */
+  inboundDebounceMaxWaitMs: Volatile<number>
+  /**
    * Additional peers allowed to use this channel, one per line.
    *
    * Empty does not mean "no gate": it means the user who scanned the login -
@@ -232,6 +250,11 @@ export const Config = z.object({
   // At least one: zero attempts would abandon a throttled reply on its first
   // refusal, which is exactly the silent drop this policy exists to prevent.
   maxThrottleAttempts: z.number().min(1).default(DEFAULT_MAX_THROTTLE_ATTEMPTS).volatile(),
+  // Debounce, in milliseconds. Zero is a legitimate "deliver immediately", so
+  // the floor is 0; the default is the short quiet period README's lab asks
+  // for. The cap is clamped to at least the window in the buffer itself.
+  inboundDebounceMs: z.number().min(0).default(DEFAULT_INBOUND_DEBOUNCE_MS).volatile(),
+  inboundDebounceMaxWaitMs: z.number().min(0).default(DEFAULT_INBOUND_DEBOUNCE_MAX_WAIT_MS).volatile(),
   // Who may drive a conversation. Empty is the ordinary case and does NOT mean
   // "everyone": it means the user who scanned the login, whose id the credential
   // already records. Naming anyone here replaces that default rather than adding
@@ -295,6 +318,9 @@ export function apply(ctx: Context, config: Config): void {
     // Synchronous: the run is launched detached inside, because awaiting a loop
     // that runs until shutdown would block the rest of boot.
     startChannel(ctx, config)
+    // The outbox tool belongs to this plugin's WeChat sessions only: the
+    // ownership check reads the channel that last started for this context.
+    registerOutboxTool(ctx, sessionId => activeChannels.get(ctx)?.peerOfSession(sessionId) !== undefined)
     // Detached for the same reason: it waits for a service that arrives later in
     // the boot, and the tree must not be held open on that.
     void mountLoginPanel(ctx, config)
@@ -487,6 +513,9 @@ function channelRun(ctx: Context, config: Config): SingleRun {
 
 /** One run owner per context, so a reload does not inherit a dead one. */
 const runs = new WeakMap<Context, SingleRun>()
+
+/** The channel most recently started for a context, for the outbox tool's ownership check. */
+const activeChannels = new WeakMap<Context, Channel>()
 
 /** One reporter per context, so every diagnostic lands in the same file. */
 const reporters = new WeakMap<Context, Report>()
@@ -685,7 +714,10 @@ async function runChannel(ctx: Context, config: Config, signal: AbortSignal): Pr
     // operator pastes into `allow`, and a reply would tell a stranger the bot is
     // alive.
     onPeerDenied: peerId => { report('peer refused: not in the allowed list', peerId) },
-    onChannel: channel => { channelRef.current = channel },
+    onChannel: channel => {
+      channelRef.current = channel
+      activeChannels.set(ctx, channel)
+    },
     // Resolved before the run so a restart resumes where the last one stopped
     // rather than replaying the conversation it already answered.
     ...(account === undefined ? {} : { initialCursor: await cursors.load(account.accountId) }),
@@ -727,6 +759,8 @@ async function runChannel(ctx: Context, config: Config, signal: AbortSignal): Pr
     // Read once per run, like the other config values: a change made in the page
     // applies to the runs started after it.
     maxMessageChars: config.maxMessageChars.get(),
+    inboundDebounceMs: config.inboundDebounceMs.get(),
+    inboundDebounceMaxWaitMs: config.inboundDebounceMaxWaitMs.get(),
     minSendIntervalMs: config.minSendIntervalMs.get(),
     maxThrottleAttempts: config.maxThrottleAttempts.get(),
     // A send that worked is recorded too: with only failures logged, "no output"

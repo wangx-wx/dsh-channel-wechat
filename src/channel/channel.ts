@@ -22,9 +22,11 @@ import {
   type AgentRegistryLike,
   type PeerGenerationsLike,
 } from '../bridge/peer-map.ts'
-import { deliverInbound } from '../bridge/dispatcher.ts'
+import { deliverInbound, deliverInboundBatch, type InboundInput } from '../bridge/dispatcher.ts'
 import { ReplyQueue, extractAssistantText, type ReplySender } from '../bridge/reply.ts'
 import { createOutbound } from './outbound.ts'
+import { createInboundBuffer, DEFAULT_INBOUND_DEBOUNCE_MAX_WAIT_MS, type InboundBuffer } from './inbound-buffer.ts'
+import { OutboxRouter } from '../bridge/outbox.ts'
 import { createPeerLifecycle } from './peer-lifecycle.ts'
 import { createCommandContext } from './command-context.ts'
 import { parseCommandLine } from '../bridge/commands.ts'
@@ -33,7 +35,7 @@ import { DEFAULT_TURN_SETTLE_TIMEOUT_MS, settleWithin } from './settle.ts'
 import { runLocalCommand, type LocalCommandContext } from '../bridge/local-commands.ts'
 import type { NativeCommandRow } from '../bridge/native-commands.ts'
 import type { ModelCommandContext } from '../bridge/model-commands.ts'
-import { parseInboundMessage, type InboundMedia } from '../wechat/inbound.ts'
+import { parseInboundMessage, type InboundMedia, type InboundMessage } from '../wechat/inbound.ts'
 import { presentedFilesFrom, type PresentedFile } from '../bridge/deliverables.ts'
 import type { ContentBlock } from '@deepseek-ai/dsh-llm'
 import { monitorLoop, type MonitorResponse } from './monitor.ts'
@@ -136,6 +138,22 @@ export interface ChannelOptions {
   minSendIntervalMs?: number
   /** How many times a throttled reply may be retried; see `ReplyQueue`. */
   maxThrottleAttempts?: number
+  /**
+   * Debounce window for one peer's consecutive messages, in milliseconds.
+   *
+   * Positive values hold ordinary messages until the peer has been quiet this
+   * long and deliver them as one turn. Commands and card replies always bypass
+   * the buffer. Absent (or zero) disables buffering, which is what the tests
+   * that are not about debouncing use.
+   */
+  inboundDebounceMs?: number
+  /**
+   * Longest a buffered message may wait after the first one, in milliseconds.
+   *
+   * Caps the sliding window so continuous typing cannot starve the turn.
+   * Defaults to {@link DEFAULT_INBOUND_DEBOUNCE_MAX_WAIT_MS}.
+   */
+  inboundDebounceMaxWaitMs?: number
   /** Observe a handler failure; the loop continues either way. */
   onMessageError?: (error: unknown, message: unknown) => void
   /**
@@ -323,6 +341,10 @@ export class Channel {
   private readonly commandWork = new Set<Promise<void>>()
   /** Turns one answer into the messages the transport accepts. */
   private readonly outbound: ReturnType<typeof createOutbound>
+  /** Holds a peer's consecutive ordinary messages into one turn; absent when disabled. */
+  private readonly inbound: InboundBuffer<unknown> | undefined
+  /** Watches the durable outbox tool calls for successful, model-authored bubbles. */
+  private readonly outbox = new OutboxRouter()
   /** Ending, moving, and cancelling a peer's conversation. */
   private readonly lifecycle: ReturnType<typeof createPeerLifecycle>
 
@@ -358,6 +380,17 @@ export class Channel {
       queue: this.replies,
       ...(options.maxMessageChars === undefined ? {} : { maxMessageChars: options.maxMessageChars }),
     })
+    const debounceMs = options.inboundDebounceMs ?? 0
+    this.inbound = debounceMs > 0
+      ? createInboundBuffer<unknown>({
+          debounceMs,
+          maxWaitMs: options.inboundDebounceMaxWaitMs ?? DEFAULT_INBOUND_DEBOUNCE_MAX_WAIT_MS,
+          onFlush: (peerId, messages) => this.flushInbound(peerId, messages),
+          onError: (error, _peerId, messages) => {
+            this.options.onMessageError?.(error, messages[messages.length - 1])
+          },
+        })
+      : undefined
     this.lifecycle = createPeerLifecycle({ peers: this.peers, sessionToPeer: this.sessionToPeer })
   }
 
@@ -401,6 +434,10 @@ export class Channel {
         // only classifies; running it is `handleMessage`'s job.
         const isSkill = command !== undefined && await isSkillInvocation(command.name, this.skillClaim(peerId))
         if (command !== undefined && !isSkill) {
+          // Arrival order: anything the debounce still holds was sent before
+          // this command. Triggered, not awaited - a command (`/stop` above
+          // all) must never wait behind a running turn.
+          void this.inbound?.flush(peerId)
           const ran = work()
           this.commandWork.add(ran)
           void ran.finally(() => this.commandWork.delete(ran))
@@ -413,10 +450,27 @@ export class Channel {
         // anything queued behind that turn can never arrive and the card would
         // deadlock the very conversation it is asking about.
         if (text !== undefined && this.cards?.addressesCard(text) === true) {
+          void this.inbound?.flush(peerId)
           const reply = work()
           this.commandWork.add(reply)
           void reply.finally(() => this.commandWork.delete(reply))
           await reply
+          return
+        }
+        // A skill invocation is a turn (so it queues like one), but its line
+        // must reach the agent unmixed: the harness recognizes the gesture by
+        // scanning the delivered message. Flush what came before it and do not
+        // let the debounce absorb it into a numbered batch.
+        if (isSkill) {
+          void this.inbound?.flush(peerId)
+        } else if (this.inbound !== undefined) {
+          // Ask access here as well as on delivery, so a refused sender never
+          // gets a buffer slot or a timer in the first place.
+          if (!this.options.access.allows(peerId)) {
+            this.options.onPeerDenied?.(peerId)
+            return
+          }
+          this.inbound.push(peerId, message)
           return
         }
         const task = this.peers.runExclusive(peerId, work)
@@ -435,6 +489,29 @@ export class Channel {
       signal: controller.signal,
     })
     return this.running
+  }
+
+  /**
+   * Queue one debounced batch as a turn, behind this peer's earlier work.
+   *
+   * `runExclusive` is the same per-peer serialization every single message
+   * went through; the batch simply takes one slot instead of one per fragment.
+   * @param peerId - the conversation the messages came from.
+   * @param messages - the raw messages collected by the debounce buffer.
+   * @returns when the turn (and its reply enqueueing) has settled.
+   */
+  private flushInbound(peerId: string, messages: readonly unknown[]): Promise<void> {
+    const task = this.peers.runExclusive(peerId, async () => {
+      try {
+        await this.handleBatch(peerId, messages)
+      } catch (error) {
+        this.options.onMessageError?.(error, messages[messages.length - 1])
+      }
+    })
+    this.turnWork.add(task)
+    const release = (): void => { this.turnWork.delete(task) }
+    void task.then(release, release)
+    return task
   }
 
   /**
@@ -479,6 +556,9 @@ export class Channel {
   /** Wait for queued work to finish; call after {@link run} in tests. */
   async settled(): Promise<void> {
     await this.running
+    // Flush whatever the debounce still holds: the poll loop has ended, so a
+    // timer that would fire later would be after the caller stopped waiting.
+    await this.inbound?.drain()
     await Promise.allSettled([...this.turnWork])
     // Commands may still be running after the loop exits; their replies are
     // queued from inside them, so waiting for the queue first would miss them.
@@ -506,6 +586,12 @@ export class Channel {
     // would hang the shutdown on the very card being abandoned.
     this.cards?.dispose()
     this.controller?.abort()
+    // Deliver what the debounce still holds before waiting on the turns. The
+    // cursor already advanced past these messages at the transport, so WeChat
+    // will not replay them; dropping them here would lose them. `flushAll`
+    // starts every delivery synchronously, so the tasks are in `turnWork`
+    // before the snapshot below is taken.
+    void this.inbound?.flushAll()
     // The turns it started: each one enqueues its answer as it commits, so the
     // drain below has to run after this rather than before it.
     // Bounded, and giving up is reported: the reply is lost either way, and
@@ -525,6 +611,7 @@ export class Channel {
     await this.peers.disposeAll()
     this.tokens.clear()
     this.sessionToPeer.clear()
+    this.outbox.clear()
   }
 
   /**
@@ -565,6 +652,15 @@ export class Channel {
     // Only sessions this channel created are its to answer for.
     const peerId = this.sessionToPeer.get(sessionId)
     if (peerId === undefined) return
+
+    // An explicitly requested mid-turn bubble: a successful `wechat_say` tool
+    // call, never ordinary assistant narration. The text comes from the tool
+    // arguments (via the router) and shares the reply queue with final answers.
+    const outbox = this.outbox.observe(sessionId, event)
+    if (outbox !== undefined) {
+      this.enqueueReply(peerId, outbox)
+      return
+    }
 
     // A declared deliverable is a second kind of answer, alongside the model's
     // text - so it is routed before the text check, which would otherwise
@@ -770,6 +866,73 @@ export class Channel {
       // In `finally` because a turn that failed still has to take the
       // indicator down; an indicator left running reads as a hung bot.
       await this.options.typing?.stop(parsed.peerId)
+    }
+  }
+
+  /**
+   * Deliver one debounced batch of a peer's messages as a single turn.
+   *
+   * These are only ordinary messages: commands, card replies and skill lines
+   * bypass the buffer in `serialize` using the same classification this file's
+   * single-message path uses. So a batch keeps the sequence a single message
+   * has - access gate, token, session, media, typing, one followup, wait for
+   * idle - and the only thing new is that the user message carries every item
+   * in arrival order.
+   * @param peerId - the conversation the messages came from.
+   * @param messages - the raw messages collected by the debounce buffer.
+   */
+  private async handleBatch(peerId: string, messages: readonly unknown[]): Promise<void> {
+    const parsed: InboundMessage[] = []
+    for (const message of messages) {
+      const p = parseInboundMessage(message as never)
+      if (p === undefined) continue
+      if (!this.options.access.allows(p.peerId)) {
+        this.options.onPeerDenied?.(p.peerId)
+        continue
+      }
+      parsed.push(p)
+    }
+    if (parsed.length === 0) return
+
+    // The reply must echo the newest token in the batch: it is the most recent
+    // credential the conversation issued, and the others may already be stale.
+    const last = parsed[parsed.length - 1] as InboundMessage
+    this.tokens.set(peerId, last.contextToken)
+
+    for (const p of parsed) {
+      if (p.quoted === true && p.quote === undefined) {
+        this.options.onUnreadableQuote?.(`from ${p.peerId}`)
+      }
+    }
+
+    const handle = await this.peers.sessionFor(peerId)
+    this.sessionToPeer.set(String(handle.agent.id), peerId)
+    this.peers.require(handle)
+
+    const inputs: InboundInput[] = []
+    for (const p of parsed) {
+      const prepared = await this.prepareMedia(p.media)
+      inputs.push({
+        peerId: p.peerId,
+        text: p.text,
+        contextToken: p.contextToken,
+        messageId: p.messageId,
+        ...(p.quote === undefined ? {} : { quote: p.quote }),
+        ...(p.quoted === true ? { quoted: true as const } : {}),
+        ...(prepared.parts.length === 0 ? {} : { parts: prepared.parts }),
+        ...(prepared.notes.length === 0 ? {} : { notes: prepared.notes }),
+      })
+    }
+
+    this.options.onTurnStarted?.()
+    await this.options.typing?.start(peerId)
+    try {
+      deliverInboundBatch(agentOf(handle), inputs, { isLive: () => this.peers.has(peerId) })
+      // Same wait as the single-message path: a turn is settled only when the
+      // agent goes idle, and the reply comes from the committed events.
+      await agentOf(handle).whenIdle?.()
+    } finally {
+      await this.options.typing?.stop(peerId)
     }
   }
 }
