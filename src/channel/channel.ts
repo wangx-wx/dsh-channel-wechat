@@ -17,6 +17,7 @@
 
 import {
   PeerMap,
+  peerIdFromSessionId,
   type AgentHandleLike,
   type AgentPresetsLike,
   type AgentRegistryLike,
@@ -294,6 +295,16 @@ export interface ChannelOptions {
    * which is shared with the reply path.
    */
   sendDeliverables?: (peerId: string, files: readonly PresentedFile[], contextToken?: string) => Promise<void>
+  /**
+   * Channel-owned sessions persisted by an earlier process.
+   *
+   * `sessionToPeer` is normally filled when an inbound message reaches
+   * `sessionFor`. After a host restart a scheduled or heartbeat turn can commit an
+   * answer before any WeChat message arrives; without the restored routing
+   * that answer has no peer and is dropped (the user never sees it). Read at
+   * construction, so it is in place before `attach` can deliver an event.
+   */
+  restoredSessionIds?: readonly string[]
 }
 
 /**
@@ -359,6 +370,14 @@ export class Channel {
       ...(options.maxMessageChars === undefined ? {} : { maxMessageChars: options.maxMessageChars }),
     })
     this.lifecycle = createPeerLifecycle({ peers: this.peers, sessionToPeer: this.sessionToPeer })
+    // A session id is a pure function of the peer (see sessionIdFor), so the
+    // routing can be rebuilt without a fresh inbound message. The parser
+    // ignores ids that are not this channel's, and the mapping for a rotated
+    // session is the same peer it was derived for.
+    for (const sessionId of options.restoredSessionIds ?? []) {
+      const peerId = peerIdFromSessionId(sessionId)
+      if (peerId !== undefined) this.sessionToPeer.set(sessionId, peerId)
+    }
   }
 
   /** Poll until stopped. Resolves when the loop has exited. */

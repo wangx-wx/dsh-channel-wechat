@@ -21,7 +21,7 @@ import { enumeratesAccounts, loadAccount, listAccounts, saveAccount, forgetAccou
 import { runStartupAction } from './login-command.ts'
 import { claimAppArgument } from './cmdline.ts'
 import { createApiClient } from './wechat/api.ts'
-import type { AgentPresetsLike } from './bridge/peer-map.ts'
+import { SESSION_ID_PREFIX, type AgentPresetsLike } from './bridge/peer-map.ts'
 import { createNativeCommandExecutor, createNativeCommandLister, createSkillClaimer, createSkillLister, type CommandRuntimeLike, type SkillRegistryLike } from './bridge/native-commands.ts'
 import { CursorStore } from './channel/cursor-store.ts'
 import { PeerSessionStore } from './channel/peer-session-store.ts'
@@ -640,6 +640,12 @@ async function runChannel(ctx: Context, config: Config, signal: AbortSignal): Pr
     // exists", calls `create` for an id that does, and the registry rejects it -
     // dropping every inbound message for the life of the process.
     sessionExists: sessionExistsOf(ctx),
+    // Routing after a restart: a scheduled or heartbeat turn can commit an
+    // answer before this process receives any WeChat message. Such a turn
+    // already belongs to a persisted channel session, so its peer can be
+    // rebuilt from the session id - but only if the channel knows the session
+    // exists before it subscribes to session events (see Channel.attach).
+    listPersistedSessions: persistedChannelSessionsOf(ctx, report),
     // The model's answer is read from the durable `assistant/message` event, so
     // a run that does not subscribe here answers into nothing. No test that
     // calls `Channel.attach` itself can see that - only the production wiring
@@ -765,6 +771,44 @@ function sessionExistsOf(ctx: Context): (sessionId: string) => Promise<boolean> 
       // An unreadable store is not a reason to attempt a create that would throw
       // for a session that does exist; resuming reports its own failure.
       return true
+    }
+  }
+}
+
+/**
+ * List the channel-owned sessions an earlier process stored, for reply routing.
+ *
+ * The channel's session id is a pure function of the peer, so the persisted
+ * session headers alone are enough to rebuild `sessionToPeer` - required for
+ * a scheduled or heartbeat turn that commits with no inbound WeChat message
+ * after a restart. Only ids under this plugin's prefix are listed.
+ *
+ * When the deployment has no session persistence, or its backend has no list
+ * operation (a structural test double can be only `stat`), the list is empty:
+ * this is the same state as a fresh install with no sessions to recover.
+ *
+ * @param ctx - the plugin's cordis context.
+ * @param report - the reporter; a failed list is said there, not silently kept.
+ * @returns the list callback the runtime asks before attaching to session events.
+ */
+function persistedChannelSessionsOf(ctx: Context, report: Report): () => Promise<readonly string[]> {
+  const persistence = ctx.get('sessionPersistence') as
+    | { list?: () => Promise<readonly { header?: { id?: unknown } }[]> }
+    | undefined
+  const list = persistence?.list
+  if (persistence === undefined || typeof list !== 'function') return async () => []
+  return async () => {
+    try {
+      const snapshots = await list.call(persistence)
+      return snapshots
+        .map(snapshot => snapshot?.header?.id)
+        .filter((id): id is string => typeof id === 'string' && id.startsWith(SESSION_ID_PREFIX))
+    } catch (error) {
+      // Do not fail the channel because a listing did: a new inbound message
+      // still reaches its session through the ordinary path. Say it because
+      // the reported defect is exactly an answer lost before that message.
+      report('could not list persisted sessions to restore reply routing', error)
+      return []
     }
   }
 }

@@ -2115,3 +2115,82 @@ describe('the admission gate over a real boot', () => {
     else process.env['DSH_HOME'] = previous
   }, 30_000)
 })
+
+describe('reply routing restored after a restart', () => {
+  it('sends a scheduled turn answer before any inbound WeChat message', async () => {
+    // After a host restart or config reload, a scheduled turn can commit its
+    // `assistant/message` into an existing session before any WeChat message
+    // arrives to populate sessionToPeer.
+    const previous = process.env['DSH_HOME']
+    const home = tempHome('dsh-wechat-restore-')
+    process.env['DSH_HOME'] = home
+
+    const sent: string[] = []
+    let polls = 0
+    vi.stubGlobal('fetch', vi.fn(async (url: string | URL | Request, init?: RequestInit) => {
+      const href = String(url)
+      if (href.includes('getupdates')) {
+        polls += 1
+        // No inbound messages at all: this whole test is about the case where a
+        // scheduled run produces the first post-restart session event.
+        return new Response(JSON.stringify({ ret: 0, msgs: [], get_updates_buf: `c${polls}` }), { status: 200 })
+      }
+      if (href.includes('sendmessage')) {
+        const body = JSON.parse(String(init?.body ?? '{}')) as {
+          msg?: { item_list?: { text_item?: { text?: string } }[] }
+        }
+        const text = body.msg?.item_list?.[0]?.text_item?.text
+        if (typeof text === 'string') sent.push(text)
+      }
+      return new Response(JSON.stringify({ ret: 0 }), { status: 200 })
+    }) as unknown as typeof fetch)
+
+    const ctx = new Context()
+    provideCmdline(ctx, { args: [], exit: () => {}, ready: { commit() {}, await: async () => {} } } as never)
+    await ctx.plugin(CredentialsLocal as never, {} as never)
+    await ctx.plugin(CommandRuntime)
+    ctx.provide('agentDefaultModel', {
+      currentSelection: () => ({ provider: 'deepseek-official', model: 'deepseek-v4.1-flash' }),
+    })
+    ctx.provide('agents', {
+      async create() { throw new Error('no inbound message should create a session') },
+      async resume() { throw new Error('no inbound message should resume a session') },
+      get: () => undefined,
+    })
+    // What the durable session store reports after the previous process exited:
+    // the peer's session still exists on disk, but this process has never seen
+    // a message from that peer.
+    ctx.provide('sessionPersistence', {
+      stat: async () => undefined,
+      list: async () => [{ header: { id: 'channel-wechat-user-7' }, revision: 'r1' }],
+    })
+    await saveAccount(ctx, { botToken: 'tok-1', accountId: 'bot-9', userId: PEER })
+    await mountChannel(
+      ctx,
+      ['cmdlineArgs', 'credentials', 'agents', 'commands', 'agentDefaultModel'],
+      { cwd: '/work' },
+    )
+
+    try {
+      // Run has started, so the session-event listener is attached.
+      await until(async () => polls > 0, 5_000)
+      const emit = ctx.emit.bind(ctx) as unknown as (
+        name: string, session: { id: string; header: { cwd: string } }, event: unknown,
+      ) => void
+      emit('session/event',
+        { id: 'channel-wechat-user-7', header: { cwd: '/work' } },
+        {
+          type: 'assistant/message',
+          data: { message: { content: [{ type: 'text', text: '定时轮的回答' }] } },
+        })
+
+      await until(async () => sent.length > 0, 5_000)
+    } finally {
+      await ctx.fiber.dispose()
+      if (previous === undefined) delete process.env['DSH_HOME']
+      else process.env['DSH_HOME'] = previous
+    }
+
+    expect(sent).toEqual(['定时轮的回答'])
+  }, 30_000)
+})

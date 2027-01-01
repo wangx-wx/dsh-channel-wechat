@@ -108,6 +108,8 @@ function build(options: {
   onUnreadableQuote?: (detail: unknown) => void
   /** What `/models` and `/model` read and write. */
   models?: ModelCommandContext
+  /** Session ids persisted by an earlier process, for restart routing. */
+  restoredSessionIds?: readonly string[]
   /** The typing indicator, when the test observes its lifecycle. */
   typing?: { start: (peerId: string) => Promise<void>; stop: (peerId: string) => Promise<void> }
   /** Longest text one message may carry; a longer reply is split. */
@@ -164,6 +166,7 @@ function build(options: {
     // lands on the new conversation.
     sessionExists: async sessionId => options.registry.exists(sessionId),
     ...(options.models === undefined ? {} : { models: options.models }),
+    ...(options.restoredSessionIds === undefined ? {} : { restoredSessionIds: options.restoredSessionIds }),
     ...(options.maxMessageChars === undefined ? {} : { maxMessageChars: options.maxMessageChars }),
     ...(options.claimsSkill === undefined ? {} : { claimsSkill: options.claimsSkill }),
   })
@@ -238,6 +241,67 @@ describe('a polled message reaches its session', () => {
     await channel.settled()
 
     expect(sent).toEqual([{ peerId: 'user-7', text: 'still here', token: 'ctx-1' }])
+  })
+})
+
+describe('reply routing after a restart', () => {
+  it('routes the first answer from a persisted session before any inbound message', async () => {
+    // The regression: after a restart, a scheduled or heartbeat turn can
+    // commit its `assistant/message` while this process has not yet seen a
+    // WeChat message. The new Channel had an empty `sessionToPeer`, so the
+    // answer was dropped; only the next inbound message filled the map.
+    const f = fakeRegistry()
+    const { channel, sent } = build({
+      registry: f,
+      // A brand-new Channel with no memory, told what the last process left on disk.
+      restoredSessionIds: ['channel-wechat-user-7'],
+    })
+
+    channel.onSessionEvent('channel-wechat-user-7', {
+      type: 'assistant/message',
+      data: { message: { content: [{ type: 'text', text: 'scheduled answer' }] } },
+    })
+    await channel.settled()
+
+    expect(sent.map(entry => ({ peerId: entry.peerId, text: entry.text })))
+      .toEqual([{ peerId: 'user-7', text: 'scheduled answer' }])
+    expect(f.followed).toEqual([])
+  })
+
+  it('also routes a rotated session id to the same peer', async () => {
+    const f = fakeRegistry()
+    const { channel, sent } = build({
+      registry: f,
+      restoredSessionIds: ['channel-wechat-user-7~g1'],
+    })
+
+    channel.onSessionEvent('channel-wechat-user-7~g1', {
+      type: 'assistant/message',
+      data: { message: { content: [{ type: 'text', text: 'after /new' }] } },
+    })
+    await channel.settled()
+
+    expect(sent.map(entry => entry.text)).toEqual(['after /new'])
+  })
+
+  it('does not claim persisted sessions that are not this channel\u2019s', async () => {
+    const f = fakeRegistry()
+    const { channel, sent } = build({
+      registry: f,
+      restoredSessionIds: ['some-other-plugin-session', 'channel-wechat-user-7~gx'],
+    })
+
+    channel.onSessionEvent('some-other-plugin-session', {
+      type: 'assistant/message',
+      data: { message: { content: [{ type: 'text', text: 'not ours' }] } },
+    })
+    channel.onSessionEvent('channel-wechat-user-7~gx', {
+      type: 'assistant/message',
+      data: { message: { content: [{ type: 'text', text: 'malformed' }] } },
+    })
+    await channel.settled()
+
+    expect(sent).toEqual([])
   })
 })
 

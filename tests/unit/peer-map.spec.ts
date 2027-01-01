@@ -14,7 +14,7 @@
  */
 
 import { describe, expect, it } from 'vitest'
-import { PeerMap, sessionIdFor } from '../../src/bridge/peer-map.ts'
+import { PeerMap, peerIdFromSessionId, sessionIdFor } from '../../src/bridge/peer-map.ts'
 
 /**
  * A stand-in for the pieces of `ctx.agents` the map uses.
@@ -261,6 +261,29 @@ describe('session identity', () => {
     const realPeerId = 'o9cq801j8x36C_4pcNTQF6aAqKIg@im.wechat'
 
     expect(sessionIdFor(realPeerId, 0)).toBe(`channel-wechat-${realPeerId}`)
+  })
+})
+
+describe('recovering the peer from a persisted session id', () => {
+  it('recovers peer and generation from session ids this channel writes', () => {
+    expect(peerIdFromSessionId('channel-wechat-user-7')).toBe('user-7')
+    expect(peerIdFromSessionId(sessionIdFor('user-7', 1))).toBe('user-7')
+    expect(peerIdFromSessionId(sessionIdFor('o9cq801j8x36C_4pcNTQF6aAqKIg@im.wechat', 3))).toBe('o9cq801j8x36C_4pcNTQF6aAqKIg@im.wechat')
+  })
+
+  it('is the inverse of the tilde escaping, so a peer containing ~g cannot collide', () => {
+    for (const peerId of ['user~g1', 'user~7E2', 'a~b~c', 'user~7E7E']) {
+      expect(peerIdFromSessionId(sessionIdFor(peerId, 0))).toBe(peerId)
+      expect(peerIdFromSessionId(sessionIdFor(peerId, 2))).toBe(peerId)
+    }
+  })
+
+  it('does not claim another plugin\u2019s session or a malformed rotated suffix', () => {
+    expect(peerIdFromSessionId('some-other-plugin-session')).toBeUndefined()
+    expect(peerIdFromSessionId('channel-wechat-')).toBeUndefined()
+    expect(peerIdFromSessionId('channel-wechat-user-7~g')).toBeUndefined()
+    expect(peerIdFromSessionId('channel-wechat-user-7~g0')).toBeUndefined()
+    expect(peerIdFromSessionId('channel-wechat-user-7~gx')).toBeUndefined()
   })
 })
 

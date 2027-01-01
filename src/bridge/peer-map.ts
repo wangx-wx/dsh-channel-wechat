@@ -280,6 +280,38 @@ export function sessionIdFor(peerId: string, generation = 0): SessionId {
 }
 
 /**
+ * Recover the peer a channel-owned session id was derived for.
+ *
+ * The inverse of {@link sessionIdFor}, used when a process starts and has only
+ * the persisted session headers: a scheduled or heartbeat turn can commit its
+ * answer before any WeChat message arrives, and that answer is routed by this
+ * id. `sessionToPeer` is otherwise filled only when an inbound message reaches
+ * `PeerMap.sessionFor`, so the first post-restart answer would have no peer.
+ *
+ * Only ids carrying this channel's prefix are claimed. A rotated id must end
+ * in a positive decimal generation; anything else (another plugin's id, a
+ * malformed suffix) is not a session this channel wrote.
+ * @param sessionId - a persisted session id.
+ * @returns the peer id, or `undefined` when the id is not this channel's.
+ */
+export function peerIdFromSessionId(sessionId: string): string | undefined {
+  if (!sessionId.startsWith(SESSION_ID_PREFIX)) return undefined
+  const rest = sessionId.slice(SESSION_ID_PREFIX.length)
+  if (rest === '') return undefined
+  const separator = rest.indexOf(GENERATION_SEPARATOR)
+  if (separator !== -1) {
+    const generation = rest.slice(separator + GENERATION_SEPARATOR.length)
+    if (!/^[1-9][0-9]*$/.test(generation)) return undefined
+  }
+  const escaped = separator === -1 ? rest : rest.slice(0, separator)
+  if (escaped === '') return undefined
+  // `escapePeerId` writes `~7E` for every literal tilde, and this is its
+  // inverse: a peer containing a literal `~7E` was escaped to `~7E7E`, which
+  // this turns back into `~7E` without ambiguity.
+  return escaped.replaceAll('~7E', '~')
+}
+
+/**
  * The session header behind one handle, when the handle carries a session.
  *
  * Structural because several tests build handles without one, and a handle with
