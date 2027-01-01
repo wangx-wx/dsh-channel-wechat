@@ -112,6 +112,25 @@ GUI Local Storage 的 `dsh.sessions.current` 指向同一 `~g12`。
 
 **依据**：plan-v1 §5.2；`src/bridge/reply.ts`。
 
+### 重启后：session→peer 路由必须在 attach 前恢复
+
+**规则**：`Channel` 构造时用 `restoredSessionIds` 填 `sessionToPeer`；`startChannelFromStore` 在
+`channel.attach(sessionEvents)` **之前** `await options.listPersistedSessions()`。来源是
+`sessionPersistence.list()` 里带 `channel-wechat-` 前缀的会话 id。id 是 peer 的纯函数
+（`sessionIdFor`: gen0 `channel-wechat-<escaped peer>`，轮转 `…~gN`），所以 `peerIdFromSessionId`
+能反解出 peer；只认这个前缀，畸形/外人的 id 不认。
+
+**违反的后果**：`sessionToPeer` 只在 `handleMessage` → `sessionFor` 之后才 `set`；新 Channel 是空表。
+重启后（或配置保存触发 `apply` 重跑后）**没有新的普通入站**时，定时 / 心跳轮会 commit
+`assistant/message`，`onSessionEvent` 查不到 peer → `return` → 回复被吞。session log 里有、微信没收到，
+看起来还像正常；要等下一条普通微信消息才恢复。
+
+**依据**：`src/channel/channel.ts` 的构造与 `onSessionEvent`、`src/channel/runtime.ts` 的
+`startChannelFromStore`、`src/index.ts` 的 `persistedChannelSessionsOf`、`src/bridge/peer-map.ts` 的
+`peerIdFromSessionId`；`tests/unit/peer-map.spec.ts`「recovering the peer from a persisted session id」、
+`tests/integration/channel-composition.spec.ts`「reply routing after a restart」、
+`tests/integration/channel.spec.ts`「reply routing restored after a restart」。
+
 ### 只有一轮的**最后一条**消息才是回答，带 `tool-call` 的是旁白
 
 **规则**：`extractAssistantText` 对**同一事件里含 `tool-call` 块**的 `assistant/message` 返回 `undefined`，

@@ -185,6 +185,13 @@ export interface RuntimeOptions {
   /** What `/models` and `/model` read and write. */
   models?: ModelCommandContext
   /**
+   * Ids of channel-owned sessions left on disk by an earlier process, read
+   * before the channel subscribes to session events. Rebuilds the session to
+   * peer routing so a turn that commits with no inbound message (a schedule
+   * or heartbeat after a restart) still has a peer to answer.
+   */
+  listPersistedSessions?: () => Promise<readonly string[]>
+  /**
    * Observe turns `Channel.stop` gave up waiting for.
    *
    * Forwarded rather than defaulted here: whether a stalled shutdown is worth
@@ -302,6 +309,14 @@ export async function startChannelFromStore(options: RuntimeOptions): Promise<vo
   options.onStarted?.(account.accountId)
   const typing = options.createTyping?.({ baseUrl, token })
 
+  // Before the channel subscribes to session events, and before any inbound
+  // message can arrive: after a restart a scheduled or heartbeat turn can
+  // commit its answer while this process has never seen a WeChat message. The
+  // routing that inbound delivery would have installed must already be here.
+  const restoredSessionIds = options.listPersistedSessions === undefined
+    ? []
+    : await options.listPersistedSessions()
+
   const channel = new Channel({
     registry: options.createRegistry(),
     // The poll carries the cursor and the account's own credentials; the
@@ -363,6 +378,7 @@ export async function startChannelFromStore(options: RuntimeOptions): Promise<vo
     ...(options.skills === undefined ? {} : { skills: options.skills }),
     ...(options.claimsSkill === undefined ? {} : { claimsSkill: options.claimsSkill }),
     ...(options.models === undefined ? {} : { models: options.models }),
+    ...(restoredSessionIds.length === 0 ? {} : { restoredSessionIds }),
     ...(options.onStopStalled === undefined ? {} : { onStopStalled: options.onStopStalled }),
     ...(typing === undefined ? {} : { typing }),
     ...(options.signal === undefined ? {} : { signal: options.signal }),
