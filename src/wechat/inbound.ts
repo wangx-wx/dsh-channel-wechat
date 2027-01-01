@@ -115,6 +115,64 @@ export function parseInboundMessage(message: WeixinMessage): InboundMessage | un
   }
 }
 
+/** The content-free shape of one wire message, for a diagnosis log. */
+export interface InboundWireTrace {
+  /** Wire message id, when numeric (never the text). */
+  messageId?: number
+  /** Server sequence number, when numeric. */
+  seq?: number
+  /** `1` user / `2` bot, as sent. */
+  messageType?: number
+  /** `0` new / `1` generating / `2` finished, as sent. */
+  messageState?: number
+  /** Top-level field NAMES only. */
+  fields: string[]
+  /** Per item: type and field names; text is represented by its length only. */
+  items: {
+    type?: number
+    fields: string[]
+    textLength?: number
+    voiceTextLength?: number
+    isCompleted?: boolean
+  }[]
+}
+
+/**
+ * Describe what a getUpdates message looks like without copying what it says.
+ *
+ * A missing inbound message cannot be reconstructed from a session log - if it
+ * never reached the session there is nothing there. This record is small and
+ * content-free on purpose: enums, field names and text lengths distinguish a
+ * text item from a voice item, a finished message from a generating one, and a
+ * new field from a familiar shape, without writing the user's words or a token
+ * to disk.
+ * @param message - the raw wire message.
+ * @returns the metadata to log.
+ */
+export function traceInboundMessage(message: WeixinMessage): InboundWireTrace {
+  const top = message as unknown as Record<string, unknown>
+  const items = message.item_list ?? []
+  return {
+    ...(typeof message.message_id === 'number' ? { messageId: message.message_id } : {}),
+    ...(typeof message.seq === 'number' ? { seq: message.seq } : {}),
+    ...(typeof message.message_type === 'number' ? { messageType: message.message_type } : {}),
+    ...(typeof message.message_state === 'number' ? { messageState: message.message_state } : {}),
+    fields: Object.keys(top).sort(),
+    items: items.map(item => {
+      const raw = item as unknown as Record<string, unknown>
+      const text = item.text_item?.text
+      const voiceText = item.voice_item?.text
+      return {
+        ...(typeof item.type === 'number' ? { type: item.type } : {}),
+        fields: Object.keys(raw).sort(),
+        ...(typeof text === 'string' ? { textLength: text.length } : {}),
+        ...(typeof voiceText === 'string' ? { voiceTextLength: voiceText.length } : {}),
+        ...(typeof item.is_completed === 'boolean' ? { isCompleted: item.is_completed } : {}),
+      }
+    }),
+  }
+}
+
 /**
  * Whether any item references another message.
  *

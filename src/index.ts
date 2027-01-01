@@ -160,6 +160,15 @@ export interface Config {
    */
   maxThrottleAttempts: Volatile<number>
   /**
+   * Write one content-free metadata line per message received from getUpdates.
+   *
+   * Off by default. For diagnosing a lost inbound message this records what
+   * the wire said (message_type/state, item type and field names, text lengths)
+   * without copying the user's text or a token. Only values the protocol
+   * needs to tell one shape from another are written.
+   */
+  inboundTrace: Volatile<boolean>
+  /**
    * Additional peers allowed to use this channel, one per line.
    *
    * Empty does not mean "no gate": it means the user who scanned the login -
@@ -232,6 +241,7 @@ export const Config = z.object({
   // At least one: zero attempts would abandon a throttled reply on its first
   // refusal, which is exactly the silent drop this policy exists to prevent.
   maxThrottleAttempts: z.number().min(1).default(DEFAULT_MAX_THROTTLE_ATTEMPTS).volatile(),
+  inboundTrace: z.boolean().default(false).volatile(),
   // Who may drive a conversation. Empty is the ordinary case and does NOT mean
   // "everyone": it means the user who scanned the login, whose id the credential
   // already records. Naming anyone here replaces that default rather than adding
@@ -713,6 +723,9 @@ async function runChannel(ctx: Context, config: Config, signal: AbortSignal): Pr
     // These two are the ones that hid a live defect: every restart rejected the
     // session create and reported it here, where nothing could read it.
     onMessageError: (error, _message) => { report('inbound message failed', error) },
+    ...(config.inboundTrace.get()
+      ? { onInboundTrace: (trace: unknown) => { report('inbound wire', JSON.stringify(trace)) } }
+      : {}),
     // Names the wire shape rather than leaving it to be inferred: a quoted reply
     // whose content never arrived and an ordinary message look identical once
     // delivered.

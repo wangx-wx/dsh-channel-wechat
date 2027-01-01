@@ -112,6 +112,25 @@ GUI Local Storage 的 `dsh.sessions.current` 指向同一 `~g12`。
 
 **依据**：plan-v1 §5.2；`src/bridge/reply.ts`。
 
+### `message_state=1` 的入站不能静默丢：按消息 id 等到完成态，等不到要有兜底
+
+**规则**：`Channel.serialize` 在 `parseInboundMessage` 之前识别 user 的 `message_state === 1`（GENERATING）消息，
+按 `peerId + message_id/seq/client_id` 存下最新快照（`generating` map，deadline 自第一次看到起算，默认
+`DEFAULT_INBOUND_GENERATING_WAIT_MS = 10s`，`inboundGeneratingWaitMs` 可改）。同 id 的后续可解析消息
+（通常 `message_state === 2`）到达时先 `dropGenerating` 再走普通投递，只交完成态一次。等待到期仍没有完成态，
+就把最后快照的 `message_state` 改成 2 交 `handleMessage`（`promoteGenerating`）；`stop()` 里
+`flushGenerating()` 先交掉所有未决快照。**不能**再把 state1 直接当 undefined 丢掉。
+
+**为什么**：`monitorLoop` 先 `saveCursor` 再把消息交给 handler；`parseInboundMessage` 对 state1 返回
+undefined 且无任何 error 日志，如果服务端不重投完成态，这条消息就静默消失，session 里毫无痕迹。官方
+`@tencent-weixin/openclaw-weixin@2.4.10` 的 monitor 根本不过滤 `message_state`；把 state1 当“占位、等 FINISH”
+是本地假设。本规则把「等完成态」做成有界的兜底，不再把消息交给 cursor 吞掉。
+
+**依据**：`src/channel/channel.ts`（`generating` hold / `promoteGenerating` / `flushGenerating`）、
+`src/wechat/inbound.ts`（`traceInboundMessage`）、`src/index.ts` `inboundTrace` 配置；
+`tests/integration/channel-composition.spec.ts`「a message the server is still generating」4 条、
+`tests/unit/inbound.spec.ts`「diagnosing the wire shape without logging the text」。
+
 ### 只有一轮的**最后一条**消息才是回答，带 `tool-call` 的是旁白
 
 **规则**：`extractAssistantText` 对**同一事件里含 `tool-call` 块**的 `assistant/message` 返回 `undefined`，

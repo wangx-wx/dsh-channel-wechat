@@ -2115,3 +2115,86 @@ describe('the admission gate over a real boot', () => {
     else process.env['DSH_HOME'] = previous
   }, 30_000)
 })
+
+describe('inbound wire tracing through the real apply', () => {
+  it('writes the message shape to the channel log when inboundTrace is on, and never its text', async () => {
+    const previous = process.env['DSH_HOME']
+    const home = tempHome('dsh-wechat-trace-')
+    process.env['DSH_HOME'] = home
+    const secret = '这段正文不该出现在任何日志里'
+    let polls = 0
+    const followed: string[] = []
+    const live = new Map<string, unknown>()
+    vi.stubGlobal('fetch', vi.fn(async (url: string | URL | Request) => {
+      const href = String(url)
+      if (href.includes('getupdates')) {
+        polls += 1
+        return new Response(JSON.stringify({
+          ret: 0,
+          msgs: polls === 1
+            ? [{
+              message_id: 1,
+              from_user_id: PEER,
+              message_type: 1,
+              message_state: 2,
+              context_token: 'ctx-1',
+              item_list: [{ type: 1, text_item: { text: secret } }],
+            }]
+            : [],
+          get_updates_buf: `c${polls}`,
+        }), { status: 200 })
+      }
+      return new Response(JSON.stringify({ ret: 0 }), { status: 200 })
+    }) as unknown as typeof fetch)
+
+    const ctx = new Context()
+    provideCmdline(ctx, { args: [], exit: () => {}, ready: { commit() {}, await: async () => {} } } as never)
+    await ctx.plugin(CredentialsLocal as never, {} as never)
+    await ctx.plugin(CommandRuntime)
+    ctx.provide('agentDefaultModel', {
+      currentSelection: () => ({ provider: 'deepseek-official', model: 'deepseek-v4.1-flash' }),
+    })
+    ctx.provide('agents', {
+      async create({ sessionId }: { sessionId: string }) {
+        const agent = {
+          id: sessionId,
+          followup: (message: { content: readonly { text?: string }[] }) => {
+            followed.push(message.content.map(block => block.text ?? '').join(''))
+          },
+          whenIdle: async () => {},
+        }
+        live.set(sessionId, agent)
+        return { agent, dispose: async () => void live.delete(sessionId) }
+      },
+      async resume() { throw new Error('no persisted session') },
+      get: (id: string) => live.get(id),
+    })
+    await saveAccount(ctx, { botToken: 'tok-1', accountId: 'bot-9', userId: PEER })
+    await mountChannel(
+      ctx,
+      ['cmdlineArgs', 'credentials', 'agents', 'commands', 'agentDefaultModel'],
+      { cwd: '/work', inboundTrace: true },
+    )
+
+    try {
+      await until(async () => followed.length > 0, 5_000)
+      const logDir = join(home, 'channel-wechat', 'log')
+      const readLog = (): string => readdirSync(logDir)
+        .map(entry => readFileSync(join(logDir, entry), 'utf8'))
+        .join('')
+      await until(async () => {
+        try { return readLog().includes('inbound wire') } catch { return false }
+      }, 5_000)
+      const body = readLog()
+      expect(body).toContain('[channel-wechat] inbound wire: {')
+      expect(body).toContain('"messageState":2')
+      expect(body).toContain('"textLength":' + String(secret.length))
+      expect(body).not.toContain(secret)
+    } finally {
+      await ctx.fiber.dispose()
+      if (previous === undefined) delete process.env['DSH_HOME']
+      else process.env['DSH_HOME'] = previous
+    }
+  }, 30_000)
+})
+

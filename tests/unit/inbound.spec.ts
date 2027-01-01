@@ -9,7 +9,7 @@
  */
 
 import { describe, expect, it } from 'vitest'
-import { parseInboundMessage, type WeixinMessage } from '../../src/wechat/inbound.ts'
+import { parseInboundMessage, traceInboundMessage, type WeixinMessage } from '../../src/wechat/inbound.ts'
 
 /**
  * A message as the server sends it: only the fields under test are set.
@@ -374,5 +374,36 @@ describe('message identity', () => {
     const parsed = parseInboundMessage(message({ seq: 42 }, ['message_id']))
 
     expect(parsed?.messageId).toBe(42)
+  })
+})
+
+
+describe('diagnosing the wire shape without logging the text', () => {
+  it('records state, item type, field names and text length, never the text', () => {
+    const trace = traceInboundMessage(message({
+      message_id: 9,
+      message_state: 1,
+      item_list: [{
+        type: 3,
+        is_completed: false,
+        voice_item: { text: '这是一段不该出现在日志里的转写', encode_type: 7 },
+      }],
+    }))
+
+    expect(trace.messageId).toBe(9)
+    expect(trace.messageState).toBe(1)
+    expect(trace.items[0]).toMatchObject({ type: 3, isCompleted: false })
+    expect(trace.items[0]?.fields).toContain('voice_item')
+    expect(trace.items[0]?.voiceTextLength).toBe('这是一段不该出现在日志里的转写'.length)
+    const text = JSON.stringify(trace)
+    expect(text).not.toContain('不该出现在日志里')
+    expect(text).toContain('messageState')
+  })
+
+  it('does not claim a message field that is absent', () => {
+    const trace = traceInboundMessage(message({}, ['message_state']))
+
+    expect(trace).not.toHaveProperty('messageState')
+    expect(trace.fields).toContain('message_id')
   })
 })

@@ -13,7 +13,7 @@ import type { WechatAccount } from '../credentials.ts'
 import type { AgentHandleLike, AgentPresetsLike, AgentRegistryLike, PeerGenerationsLike } from '../bridge/peer-map.ts'
 import type { MessageApi } from '../wechat/api.ts'
 import { LOGIN_BASE_URL } from '../wechat/login-runner.ts'
-import { Channel, type CardAnswererLike, type SessionEventsLike } from './channel.ts'
+import { Channel, type CardAnswererLike, type ChannelOptions, type SessionEventsLike } from './channel.ts'
 import type { AccessPolicy } from './access.ts'
 import { readFileBytes, sendFileToPeer } from '../bridge/send-file.ts'
 import { uploadToCdn } from '../wechat/cdn-upload.ts'
@@ -68,6 +68,8 @@ export interface RuntimeOptions {
   maxThrottleAttempts?: number
   /** Observe a handler failure. */
   onMessageError?: (error: unknown, message: unknown) => void
+  /** Observe a content-free description of every polled message, for diagnosis. */
+  onInboundTrace?: ChannelOptions['onInboundTrace']
   /**
    * Who may drive a conversation through this channel.
    *
@@ -327,6 +329,7 @@ export async function startChannelFromStore(options: RuntimeOptions): Promise<vo
     ...(options.minSendIntervalMs === undefined ? {} : { minSendIntervalMs: options.minSendIntervalMs }),
     ...(options.maxThrottleAttempts === undefined ? {} : { maxThrottleAttempts: options.maxThrottleAttempts }),
     ...(options.onMessageError === undefined ? {} : { onMessageError: options.onMessageError }),
+    ...(options.onInboundTrace === undefined ? {} : { onInboundTrace: options.onInboundTrace }),
     access: options.access,
     ...(options.onPeerDenied === undefined ? {} : { onPeerDenied: options.onPeerDenied }),
     ...(options.onUnreadableQuote === undefined ? {} : { onUnreadableQuote: options.onUnreadableQuote }),

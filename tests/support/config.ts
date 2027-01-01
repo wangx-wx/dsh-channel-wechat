@@ -20,6 +20,7 @@ import { apply as applyChannel, Config } from '../../src/index.ts'
 export interface RawChannelConfig {
   cwd: string
   cards?: 'wechat' | 'both'
+  inboundTrace?: boolean
 }
 
 /**
