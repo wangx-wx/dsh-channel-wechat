@@ -385,12 +385,19 @@ export async function startChannelFromStore(options: RuntimeOptions): Promise<vo
   try {
     await channel.run()
   } finally {
-    // Released with the run that owns it. The context outlives the run, so
-    // leaving this to the context's own disposal would accumulate one listener
-    // per restart, each holding an already-stopped channel.
-    unsubscribe()
-    // Sessions hold a registry slot and a write lease; leaving them behind
-    // would make the next start fail on the same peer id.
-    await channel.stop()
+    try {
+      // Stopped before the subscription is released: a turn still in flight
+      // when the loop ends can commit its answer while `stop` waits for it,
+      // and that reply is read from session events. Releasing the listener
+      // first would lose exactly the answer `stop` waited for. Sessions hold
+      // a registry slot and a write lease; leaving them behind would make the
+      // next start fail on the same peer id.
+      await channel.stop()
+    } finally {
+      // Released with the run that owns it. The context outlives the run, so
+      // leaving this to the context's own disposal would accumulate one
+      // listener per restart, each holding an already-stopped channel.
+      unsubscribe()
+    }
   }
 }

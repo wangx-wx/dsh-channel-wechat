@@ -470,25 +470,32 @@ describe('slash commands', () => {
     expect(sent[0]?.text).toContain('未知命令')
   })
 
-  it('queues a skill invocation like a turn, not like a command', async () => {
-    // A command bypasses the queue because it may be the thing that stops the
-    // running turn. A skill is a turn, so letting it bypass would interleave it
-    // with the turn already running for this peer.
+  it('queues a skill invocation like a turn: it steers a running turn, not like a command', async () => {
+    // A command bypasses the delivery queue because it may be the thing that
+    // stops the running turn. A skill is turn input, so it waits for the
+    // peer's earlier message to be handed over and then joins the running turn
+    // as a steer instead of being answered as a command.
     const f = fakeRegistry()
-    const order: string[] = []
-    let release: () => void = () => {}
-    const held = new Promise<void>(resolve => { release = resolve })
+    const followed: string[] = []
+    const steered: string[] = []
+    let running = false
+    const releases: (() => void)[] = []
     f.registry.create = async ({ sessionId }: { sessionId: string }) => {
+      const text = (message: { content: readonly { text?: string }[] }) =>
+        message.content.map(block => block.text ?? '').join('')
       const agent = {
         id: sessionId,
+        get status() { return running ? 'running' as const : 'idle' as const },
         followup: (message: { content: readonly { text?: string }[] }) => {
-          const text = message.content.map(block => block.text ?? '').join('')
-          order.push(text)
-          if (text === 'first') return
-          // The skill turn blocks, so the queue is observably held.
-          void held
+          followed.push(text(message))
+          running = true
         },
-        whenIdle: async () => { if (order[0] === 'first') await held },
+        steer: (message: { content: readonly { text?: string }[] }) => {
+          steered.push(text(message))
+        },
+        whenIdle: () => new Promise<void>(resolve => {
+          releases.push(() => { running = false; resolve() })
+        }),
       }
       f.live.set(sessionId, agent)
       return { agent, dispose: async () => void f.live.delete(sessionId) }
@@ -504,14 +511,13 @@ describe('slash commands', () => {
     })
 
     await channel.run()
-    await until(() => order.length === 1)
-    // The first turn is still running, so the skill line must not have been
-    // delivered yet.
-    expect(order).toEqual(['first'])
-    release()
+    await until(() => steered.length === 1)
+    // The first turn is still running: the skill line joined it instead of
+    // being answered as a command or waiting for the whole turn to end.
+    expect(followed).toEqual(['first'])
+    expect(steered).toEqual(['/tdd'])
+    for (const release of releases.splice(0)) release()
     await channel.settled()
-
-    expect(order).toEqual(['first', '/tdd'])
   })
 })
 
@@ -1126,6 +1132,44 @@ describe('the typing indicator around a turn', () => {
 
     expect(calls).toEqual(['start:user-7', 'stop:user-7'])
   })
+
+  it('keeps the indicator up across a steered message and withdraws it once after both settle', async () => {
+    // A steered message joins the turn whose indicator is already showing.
+    // Starting again would replace its renewal timer; stopping when the first
+    // waiter returns (both await the same whole-agent idle) would hide it
+    // while the turn is still going. One start, one stop.
+    const f = fakeRegistry()
+    const spy = spyTyping()
+    let status: 'idle' | 'running' = 'idle'
+    const idleWaiters: (() => void)[] = []
+    let steered = 0
+    f.registry.create = async ({ sessionId }: { sessionId: string }) => {
+      const agent = {
+        id: sessionId,
+        get status() { return status },
+        followup: () => { status = 'running' },
+        steer: () => { steered += 1 },
+        whenIdle: () => new Promise<void>(resolve => { idleWaiters.push(resolve) }),
+      }
+      f.live.set(sessionId, agent)
+      return { agent, dispose: async () => void f.live.delete(sessionId) }
+    }
+    const { channel } = build({
+      registry: f,
+      messages: [wire('first', 1), wire('second', 2)],
+      typing: spy.typing,
+    })
+
+    await channel.run()
+    await until(() => steered === 1 && idleWaiters.length === 2)
+    expect(spy.calls).toEqual(['start:user-7'])
+
+    status = 'idle'
+    for (const resolve of idleWaiters.splice(0)) resolve()
+    await channel.settled()
+
+    expect(spy.calls).toEqual(['start:user-7', 'stop:user-7'])
+  })
 })
 
 describe('stopping', () => {
@@ -1593,6 +1637,113 @@ describe('debouncing a peer’s consecutive messages', () => {
     await channel.stop()
     expect(f.followed).toHaveLength(1)
     expect(f.followed[0]?.text).toBe('还没到点')
+  })
+})
+
+describe('steering a message into the same peer’s running turn', () => {
+  /**
+   * A fake agent whose turn stays running until {@link finishTurn} is called.
+   *
+   * `status` is what lets the dispatcher choose `steer` over `followup`, and a
+   * `whenIdle` that does not resolve is what models the turn the second
+   * message must catch in flight.
+   */
+  function gatedAgent(f: ReturnType<typeof fakeRegistry>) {
+    const followed: string[] = []
+    const steered: string[] = []
+    let status: 'idle' | 'running' = 'idle'
+    const idleWaiters: (() => void)[] = []
+    f.registry.create = async ({ sessionId }: { sessionId: string }) => {
+      const text = (message: { content: readonly { text?: string }[] }) =>
+        message.content.map(block => block.text ?? '').join('')
+      const agent = {
+        id: sessionId,
+        get status() { return status },
+        followup: (message: { content: readonly { text?: string }[] }) => {
+          followed.push(text(message))
+          status = 'running'
+        },
+        steer: (message: { content: readonly { text?: string }[] }) => {
+          steered.push(text(message))
+        },
+        whenIdle: () => new Promise<void>(resolve => { idleWaiters.push(resolve) }),
+      }
+      f.live.set(sessionId, agent)
+      return { agent, dispose: async () => void f.live.delete(sessionId) }
+    }
+    return {
+      followed,
+      steered,
+      finishTurn: () => {
+        status = 'idle'
+        for (const resolve of idleWaiters.splice(0)) resolve()
+      },
+    }
+  }
+
+  it('steers the peer’s next message into the turn that is still running', async () => {
+    // The peer queue used to include `whenIdle`, so a same-peer message could
+    // only reach the dispatcher after its predecessor's turn was idle and was
+    // always a followup. The queue now ends at the delivery: the second message
+    // must reach `deliverInbound` while the first turn runs, and become a steer.
+    const f = fakeRegistry()
+    const g = gatedAgent(f)
+    const { channel } = build({
+      registry: f,
+      messages: [wire('first', 1), wire('second', 2)],
+    })
+
+    await channel.run()
+    await until(() => g.steered.length === 1)
+
+    expect(g.followed).toEqual(['first'])
+    expect(g.steered).toEqual(['second'])
+
+    g.finishTurn()
+    await channel.settled()
+  })
+
+  it('steers a debounced batch into the running turn, in arrival order', async () => {
+    // Same defect through the debounce path: the batch is delivered through
+    // `flushInbound`, whose `runExclusive` also used to include `whenIdle`.
+    const f = fakeRegistry()
+    const g = gatedAgent(f)
+    const queue: unknown[] = [wire('first', 1)]
+    let polls = 0
+    const channel = new Channel({
+      access: openAccess(),
+      registry: f.registry as never,
+      poll: async () => {
+        polls += 1
+        return { msgs: queue.splice(0), get_updates_buf: `c${polls}` }
+      },
+      send: async () => {},
+      saveCursor: async () => {},
+      // Real timers, so the monitor is still polling when the next messages
+      // arrive and the debounce window can elapse between them.
+      sleep: async (ms: number) => await new Promise(resolve => setTimeout(resolve, Math.min(ms, 10))),
+      pollTimeoutMs: 1_000,
+      maxRunMs: 10_000,
+      inboundDebounceMs: 30,
+      inboundDebounceMaxWaitMs: 500,
+    })
+    channels.push(channel)
+
+    const running = channel.run()
+    try {
+      await until(() => g.followed.length === 1)
+      queue.push(wire('second one', 2), wire('second two', 3))
+      await until(() => g.steered.length === 1)
+
+      expect(g.followed).toEqual(['first'])
+      expect(g.steered[0]).toContain('second one')
+      expect(g.steered[0]).toContain('second two')
+      expect(g.steered[0]!.indexOf('second one')).toBeLessThan(g.steered[0]!.indexOf('second two'))
+    } finally {
+      g.finishTurn()
+      await channel.stop()
+      await running
+    }
   })
 })
 

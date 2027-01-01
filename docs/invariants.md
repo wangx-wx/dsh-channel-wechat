@@ -89,7 +89,8 @@
 
 **代价（记录在案）**：微信与 GUI 变成**同一段对话的两个入口**，用户在同一时刻两边发消息时：
 agent 正 `running` 的，微信消息以 `steer` 进入当前回合的下一步（模型可以把补充并入这一轮的回答）；
-`idle` 时才 `followup` 开新轮。微信自己的多条消息仍由 peer 队列串行。这是用户明确选择的取舍。
+`idle` 时才 `followup` 开新轮。微信自己的多条消息也仍按到达顺序投递（peer 队列只串行到交付完成，
+见下）；后到的一条赶上运行中的回合时同样走 `steer`。这是用户明确选择的取舍。
 
 **凭据结构判定，不 import**：错误按 `name === 'SessionAlreadyOwnedError'` 或消息文本识别，因为该错误类
 属于本插件刻意不依赖的 persistence 包，且要允许挂载别的 backend。
@@ -106,6 +107,16 @@ GUI Local Storage 的 `dsh.sessions.current` 指向同一 `~g12`。
 （进当前回合的下一步，模型可把补充并入回答）；否则 → `agent.followup(message)`（与以前一样开新轮）。
 `inject` 不唤醒 driver，永不使用。命令、卡片回复、skill 的 bypass 在 channel 层先于 dispatcher，不受影响；
 一个批次的到达顺序由 `buildBatchedUserMessage` 保持，整批只发一次 `steer`。
+
+**投递队列只到交付为止**：同 peer 的 `peers.runExclusive` 以前包住整个 `handleMessage` / `handleBatch`
+（含 `whenIdle`），所以正在跑的那一轮会把同 peer 的第二条消息一直挡在 `deliverInbound` 之外，
+它永远读到 idle、只能 followup。现在队列只到把消息交给 agent（`deliverInbound` / `deliverInboundBatch`
+返回）为止；`handleMessage` / `handleBatch` 把 `whenIdle`（以及 typing 收尾）交给 `waitForTurn` 的
+独立 tracked promise，记进 `turnWork`。第二条和 debounce 批次因此能在回合运行中到达 dispatcher，
+按 `status` 走 `steer`。`settled()` 反复快照 `turnWork`，`stop()` 的 `settleTurnWork` 也会把投递完成
+后才加的 wait 纳入同一个超时；typing 按 peer 记 hold，只有最后一个 hold 的 `whenIdle` 结束才 `stop`，
+steer 重叠时不会提前把指示器撤掉。`startChannelFromStore` 在 `stop()` 之后才退订 session event，
+确保 stop 期间结算的回复仍能进回复队列。`/stop`、卡片回复、skill 的分类与 bypass 不变。
 
 **竞态**：读 `status` 到调用发送之间没有 `await`（两者都是同步的）。即使状态在这之间变了也不丢：
 DSH 的 `steer` 在 driver idle 时会开一轮（`next-step` + wakeup，claim 先取 `next-step`），`followup` 在
@@ -124,7 +135,10 @@ inbox 里。`sendToAgent` 因此在 `steer` 后排队一个 microtask：如果�
 `tests/integration/channel-real-loop.spec.ts`「a steer whose status read went stale」在真实 loop 上证明 idle
 的 `steer` 会开轮，并在 `turn/end` 的 microtask 里复现、验证了 wind-down 回收；
 `tests/integration/channel.spec.ts`「steering a running turn through the real apply」证明真实 `apply`
-的单条与 debounce 批次两条路都走 `steer`。
+的单条与 debounce 批次两条路都走 `steer`；
+`tests/integration/channel-composition.spec.ts`「steering a message into the same peer’s running turn」
+经真实 poll → `serialize` 队列证明同 peer 的第二条单条消息和 debounce 批次都能在第一条 turn
+未结束时到达并 steer；「keeps the indicator up across a steered message」覆盖重叠 typing hold。
 
 **依据**：`src/bridge/dispatcher.ts` 的 `sendToAgent`、`AgentLike`。
 
@@ -227,12 +241,16 @@ inbox 里。`sendToAgent` 因此在 `steer` 后排队一个 microtask：如果�
 **规则**：`approval/request` 与 `user-questions/request` 两条 waterfall 的监听都必须带 `{ prepend: true }`；
 卡片回复**不走** `peers.runExclusive`。
 
+**2026-12-18（E-014）后**：队列只覆盖到交付为止，不再由提问中的回合持有，旧死锁路径已不在。
+卡片回复与 `/stop` 仍必须绕过——否则默认 debounce 会把 `P1 1` 这样的答复扣进缓冲或并进批次，
+`cards.answer` 等不到原样文本；`/stop` 也要能立刻穿过一条在途投递。
+
 **违反的后果，两件都是静默的**：
 
 | 漏掉的东西 | 后果 |
 |---|---|
 | `prepend: true` | GUI 自己的 answerer 先跑并抢走请求，本通道**再也看不到**，且**没有任何报错** |
-| 绕过队列 | **死锁**。提问的那一轮正阻塞在 `ask_user_question` 里，而它持有该 peer 的队列，回复永远到不了 |
+| 绕过队列 | E-014 前会**死锁**（提问中的回合持有队列，回复永远到不了）；现在仍会被 debounce 缓冲或在途投递挡住 |
 
 `/stop` 也是为同样的理由绕过队列的。
 
